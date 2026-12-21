@@ -1,0 +1,184 @@
+{
+  "date": "2026-12-21",
+  "units": {
+    "archiveReads": "milliseconds",
+    "privatePublish": "milliseconds",
+    "workerQuantiles": "microseconds"
+  },
+  "privatePublish": [
+    {
+      "name": "semver",
+      "ms": 1615
+    },
+    {
+      "name": "fflate",
+      "ms": 1499
+    },
+    {
+      "name": "typescript",
+      "ms": 3577
+    }
+  ],
+  "archiveReads": [
+    {
+      "name": "semver",
+      "read": 1,
+      "cache": "MISS",
+      "colo": "SCL",
+      "headers": 784,
+      "total": 784
+    },
+    {
+      "name": "fflate",
+      "read": 1,
+      "cache": "MISS",
+      "colo": "SCL",
+      "headers": 741,
+      "total": 752
+    },
+    {
+      "name": "typescript",
+      "read": 1,
+      "cache": "MISS",
+      "colo": "SCL",
+      "headers": 794,
+      "total": 990
+    },
+    {
+      "name": "semver",
+      "read": 2,
+      "cache": "HIT",
+      "colo": "SCL",
+      "headers": 228,
+      "total": 228
+    },
+    {
+      "name": "fflate",
+      "read": 2,
+      "cache": "HIT",
+      "colo": "SCL",
+      "headers": 198,
+      "total": 201
+    },
+    {
+      "name": "typescript",
+      "read": 2,
+      "cache": "HIT",
+      "colo": "SCL",
+      "headers": 182,
+      "total": 323
+    },
+    {
+      "name": "semver",
+      "read": 3,
+      "cache": "HIT",
+      "colo": "SCL",
+      "headers": 170,
+      "total": 170
+    },
+    {
+      "name": "fflate",
+      "read": 3,
+      "cache": "HIT",
+      "colo": "SCL",
+      "headers": 199,
+      "total": 205
+    },
+    {
+      "name": "typescript",
+      "read": 3,
+      "cache": "HIT",
+      "colo": "SCL",
+      "headers": 188,
+      "total": 358
+    }
+  ],
+  "npmCacheProbe": [
+    {
+      "site": "npmjs",
+      "mode": "empty",
+      "success": true,
+      "tarballGetLogLines": 3,
+      "cacheLogLines": 3,
+      "ENOTCACHED": false
+    },
+    {
+      "site": "npmjs",
+      "mode": "warm",
+      "success": true,
+      "tarballGetLogLines": 0,
+      "cacheLogLines": 3,
+      "ENOTCACHED": false
+    },
+    {
+      "site": "npmjs",
+      "mode": "offline",
+      "success": true,
+      "tarballGetLogLines": 0,
+      "cacheLogLines": 3,
+      "ENOTCACHED": false
+    },
+    {
+      "site": "flarehouse",
+      "mode": "empty",
+      "success": true,
+      "tarballGetLogLines": 3,
+      "cacheLogLines": 3,
+      "ENOTCACHED": false
+    },
+    {
+      "site": "flarehouse",
+      "mode": "warm",
+      "success": true,
+      "tarballGetLogLines": 3,
+      "cacheLogLines": 3,
+      "ENOTCACHED": false
+    },
+    {
+      "site": "flarehouse",
+      "mode": "offline",
+      "success": false,
+      "tarballGetLogLines": 0,
+      "cacheLogLines": 3,
+      "ENOTCACHED": true
+    }
+  ],
+  "defaultPlacementWindow": {
+    "first": "2026-12-21T17:55:19Z",
+    "last": "2026-12-21T17:59:45Z",
+    "r2OperationsAdaptiveGroups": [
+      {
+        "dimensions": {
+          "actionType": "GetObject"
+        },
+        "sum": {
+          "requests": 810
+        }
+      },
+      {
+        "dimensions": {
+          "actionType": "ListObjects"
+        },
+        "sum": {
+          "requests": 1
+        }
+      }
+    ],
+    "workersInvocationsAdaptive": [
+      {
+        "quantiles": {
+          "cpuTimeP50": 1621,
+          "cpuTimeP95": 2984,
+          "cpuTimeP99": 7108,
+          "wallTimeP50": 209803,
+          "wallTimeP95": 396740,
+          "wallTimeP99": 510216
+        },
+        "sum": {
+          "errors": 0,
+          "requests": 661
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,384 @@
+{
+  "method": {
+    "beforeAfter": "Two consecutive windows with two untimed warmups and 20 sequential measurements for each route. Times in milliseconds.",
+    "analytics": "Cloudflare adaptive aggregates by time window. CPU and wall quantiles in microseconds.",
+    "credentialPairs": "Every pair uses a new read-only token and an established read-only token with matching grants. first means the new token was checked first. Elapsed milliseconds through decoded response.",
+    "checks": "Actual response codes. Cache and credential checks used separate temporary identities."
+  },
+  "before": {
+    "start": "2026-12-21T18:43:56.345Z",
+    "finish": "2026-12-21T18:44:15.462Z",
+    "rows": [
+      {
+        "label": "/healthz",
+        "ms": [
+          12.743, 14.915, 13.105, 14.441, 11.71, 12.614, 11.946, 11.138, 12.752, 13.941, 11.472, 16.508,
+          12.446, 14.169, 14.023, 15.181, 13.398, 13.119, 20.03, 15.341
+        ],
+        "p50": 13.119,
+        "p95": 16.508
+      },
+      {
+        "label": "/npm/-/ping",
+        "ms": [
+          196.425, 182.751, 199.508, 196.061, 206.928, 190.656, 206.622, 238.807, 160.468, 218.115, 196.543,
+          206.624, 228.551, 215.317, 201.431, 208.762, 217.989, 229.212, 278.292, 203.737
+        ],
+        "p50": 206.622,
+        "p95": 238.807
+      },
+      {
+        "label": "/npm/fflate/0.8.4",
+        "ms": [
+          401.709, 457.376, 408.859, 403.844, 429.397, 412.903, 380.185, 411.658, 397.384, 395.566, 404.734,
+          375.656, 382.947, 442.566, 449.608, 479.115, 294.369, 394.311, 560.251, 404.838
+        ],
+        "p50": 404.734,
+        "p95": 479.115
+      },
+      {
+        "label": "/npm/semver/-/semver-7.8.6.tgz",
+        "ms": [
+          214.777, 234.169, 213.725, 207.372, 210.188, 214.843, 213.324, 179.243, 213.535, 284.707, 243.007,
+          208.197, 190.687, 187.748, 206.517, 213.29, 204.786, 219.113, 298.065, 230.902
+        ],
+        "p50": 213.324,
+        "p95": 284.707
+      }
+    ],
+    "analytics": {
+      "r2OperationsAdaptiveGroups": [
+        {
+          "dimensions": {
+            "actionType": "GetObject"
+          },
+          "sum": {
+            "requests": 89
+          }
+        }
+      ],
+      "workersInvocationsAdaptive": [
+        {
+          "quantiles": {
+            "cpuTimeP50": 1455,
+            "cpuTimeP95": 4058,
+            "wallTimeP50": 192970,
+            "wallTimeP95": 396146
+          },
+          "sum": {
+            "errors": 0,
+            "requests": 88
+          }
+        }
+      ]
+    }
+  },
+  "after": {
+    "start": "2026-12-21T18:44:35.072Z",
+    "finish": "2026-12-21T18:44:52.586Z",
+    "rows": [
+      {
+        "label": "/healthz",
+        "ms": [
+          14.178, 13.296, 12.347, 13.722, 14.841, 12.802, 14.134, 13.301, 14.522, 13.672, 14.737, 12.73,
+          11.924, 13.689, 13.598, 13.705, 16.279, 12.713, 15.084, 10.902
+        ],
+        "p50": 13.672,
+        "p95": 15.084
+      },
+      {
+        "label": "/npm/-/ping",
+        "ms": [
+          236.751, 273.687, 187.571, 211.033, 169.345, 179.721, 160.992, 204.292, 170.319, 170.153, 172.486,
+          166.385, 169.916, 209.385, 189.057, 203.077, 160.726, 152.438, 213.664, 170.296
+        ],
+        "p50": 172.486,
+        "p95": 236.751
+      },
+      {
+        "label": "/npm/fflate/0.8.4",
+        "ms": [
+          420.297, 379.51, 357.174, 318.905, 387.897, 385.779, 360.481, 325.648, 315.203, 415.49, 329.859,
+          373.455, 355.591, 329.803, 396.221, 316.141, 334.311, 318.729, 333.55, 318.295
+        ],
+        "p50": 334.311,
+        "p95": 415.49
+      },
+      {
+        "label": "/npm/semver/-/semver-7.8.6.tgz",
+        "ms": [
+          211.83, 215.083, 206.348, 173.657, 204.05, 183.722, 198.818, 207.752, 204.799, 164.181, 191.781,
+          175.048, 207.632, 163.444, 174.332, 380.085, 162.977, 165.171, 209.166, 162.485
+        ],
+        "p50": 191.781,
+        "p95": 215.083
+      }
+    ],
+    "analytics": {
+      "r2OperationsAdaptiveGroups": [
+        {
+          "dimensions": {
+            "actionType": "GetObject"
+          },
+          "sum": {
+            "requests": 17
+          }
+        },
+        {
+          "dimensions": {
+            "actionType": "HeadObject"
+          },
+          "sum": {
+            "requests": 71
+          }
+        }
+      ],
+      "workersInvocationsAdaptive": [
+        {
+          "quantiles": {
+            "cpuTimeP50": 1231,
+            "cpuTimeP95": 3190,
+            "wallTimeP50": 173657,
+            "wallTimeP95": 371338
+          },
+          "sum": {
+            "errors": 0,
+            "requests": 87
+          }
+        }
+      ]
+    }
+  },
+  "credentialPairs": {
+    "start": "2026-12-21T19:05:19.254Z",
+    "finish": "2026-12-21T19:06:03.852Z",
+    "path": "/npm/-/ping",
+    "edge": "SCL",
+    "rows": [
+      {
+        "first": true,
+        "initial": 392.241,
+        "repeat": 183.54
+      },
+      {
+        "first": false,
+        "initial": 411.963,
+        "repeat": 293.097
+      },
+      {
+        "first": true,
+        "initial": 384.994,
+        "repeat": 190.781
+      },
+      {
+        "first": false,
+        "initial": 533.998,
+        "repeat": 257.878
+      },
+      {
+        "first": true,
+        "initial": 342.165,
+        "repeat": 210.678
+      },
+      {
+        "first": false,
+        "initial": 415.717,
+        "repeat": 285.859
+      },
+      {
+        "first": true,
+        "initial": 462.206,
+        "repeat": 207.333
+      },
+      {
+        "first": false,
+        "initial": 519.03,
+        "repeat": 167.207
+      },
+      {
+        "first": true,
+        "initial": 422.461,
+        "repeat": 194.614
+      },
+      {
+        "first": false,
+        "initial": 540.655,
+        "repeat": 275.823
+      },
+      {
+        "first": true,
+        "initial": 408.573,
+        "repeat": 173.452
+      },
+      {
+        "first": false,
+        "initial": 384.853,
+        "repeat": 208.751
+      },
+      {
+        "first": true,
+        "initial": 507.753,
+        "repeat": 187.95
+      },
+      {
+        "first": false,
+        "initial": 454.452,
+        "repeat": 197.421
+      },
+      {
+        "first": true,
+        "initial": 388.926,
+        "repeat": 187.55
+      },
+      {
+        "first": false,
+        "initial": 410.621,
+        "repeat": 178.849
+      },
+      {
+        "first": true,
+        "initial": 448.852,
+        "repeat": 192.466
+      },
+      {
+        "first": false,
+        "initial": 409.047,
+        "repeat": 209.302
+      },
+      {
+        "first": true,
+        "initial": 403.413,
+        "repeat": 197.125
+      },
+      {
+        "first": false,
+        "initial": 395.487,
+        "repeat": 209.941
+      },
+      {
+        "first": true,
+        "initial": 392.927,
+        "repeat": 193.403
+      },
+      {
+        "first": false,
+        "initial": 407.302,
+        "repeat": 174.682
+      },
+      {
+        "first": true,
+        "initial": 414.515,
+        "repeat": 197.494
+      },
+      {
+        "first": false,
+        "initial": 400.154,
+        "repeat": 188.323
+      }
+    ]
+  },
+  "checks": {
+    "start": "2026-12-21T19:05:00.830Z",
+    "finish": "2026-12-21T19:05:14.430Z",
+    "status": {
+      "allowed": 200,
+      "warmHead": 200,
+      "warmRange": 206,
+      "warmConditional": 304,
+      "anonymous": 401,
+      "wrongSecret": 401,
+      "otherGrant": 403,
+      "otherGrantHead": 403,
+      "otherGrantRange": 403,
+      "otherGrantConditional": 403,
+      "foreignOrigin": 403,
+      "noAdmin": 403,
+      "login": 200,
+      "session": 200,
+      "cookieOnly": 401,
+      "primeBeforeRevoke": 200,
+      "revokedGet": 401,
+      "revokedHead": 401,
+      "revokedRange": 401,
+      "revokedConditional": 401,
+      "revokedSession": 401,
+      "logout": 200,
+      "active": 200,
+      "expired": 401
+    },
+    "verified": [
+      "sha512",
+      "exact-range",
+      "no-store",
+      "warm-cache",
+      "session-flags",
+      "mcp-scope",
+      "mcp-revocation"
+    ]
+  },
+  "finalNativeClients": [
+    {
+      "client": "bun",
+      "active": true,
+      "success": true,
+      "denial": false
+    },
+    {
+      "client": "npm",
+      "active": true,
+      "success": true,
+      "denial": false
+    },
+    {
+      "client": "bun",
+      "active": false,
+      "success": false,
+      "denial": true
+    },
+    {
+      "client": "npm",
+      "active": false,
+      "success": false,
+      "denial": true
+    }
+  ],
+  "finalAccessChecks": {
+    "start": "2026-12-21T19:23:29.590Z",
+    "finish": "2026-12-21T19:23:43.463Z",
+    "status": {
+      "allowed": 200,
+      "warmHead": 200,
+      "warmRange": 206,
+      "warmConditional": 304,
+      "anonymous": 401,
+      "wrongSecret": 401,
+      "otherGrant": 403,
+      "otherGrantHead": 403,
+      "otherGrantRange": 403,
+      "otherGrantConditional": 403,
+      "foreignOrigin": 403,
+      "noAdmin": 403,
+      "login": 200,
+      "session": 200,
+      "cookieOnly": 401,
+      "primeBeforeRevoke": 200,
+      "revokedGet": 401,
+      "revokedHead": 401,
+      "revokedConditional": 401,
+      "revokedRange": 401,
+      "revokedSession": 401,
+      "logout": 200,
+      "active": 200,
+      "expired": 401
+    },
+    "verified": [
+      "sha512",
+      "exact-range",
+      "no-store",
+      "warm-cache",
+      "session-flags",
+      "mcp-scope",
+      "mcp-revocation"
+    ]
+  }
+}

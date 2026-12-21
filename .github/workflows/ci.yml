@@ -1,0 +1,63 @@
+name: CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    # Never send code from public forks to a private self-hosted runner.
+    runs-on: ${{ github.event_name == 'push' && vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.4.4'
+      - run: bun install --frozen-lockfile
+      - run: bun run format:check
+      - run: bun run lint
+      - run: bun run build
+      - run: bun run test
+      - run: bun run test:local
+      - run: bun run test:routing
+      - name: Validate first-time Cloudflare setup offline
+        run: |
+          bun run setup --cloudflare
+          bun scripts/deploy.ts --dry-run
+      - run: bun run playwright install --with-deps chromium
+      - run: bun run test:e2e
+      - run: bun run smoke npm npm-large generic go mcp
+      - run: bun run smoke:worker npm npm-large generic go mcp
+      - name: Exercise every protocol and benchmark assertion
+        env:
+          BENCH_N: '3'
+          BENCH_WRITES: '2'
+        run: bun run bench
+      - name: Check concurrent publication, catalog pagination and file limits
+        run: |
+          bun run bench:scale
+          bun run bench:worker:scale
+      - name: Verify multi-block uploads across all eight formats
+        env:
+          BENCH_MIB: '18'
+        run: |
+          bun run bench:large
+          bun run bench:worker:large

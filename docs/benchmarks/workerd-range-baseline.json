@@ -1,0 +1,124 @@
+{
+  "target": "workerd-r2-simulated",
+  "date": "2026-12-21T15:46:36.664Z",
+  "client": "1.5.0",
+  "platform": "darwin",
+  "arch": "arm64",
+  "count": 1024,
+  "writers": 32,
+  "retries": 0,
+  "statuses": {
+    "200": 144,
+    "201": 1090,
+    "206": 20,
+    "403": 2,
+    "404": 1,
+    "409": 31,
+    "413": 1
+  },
+  "cache": {
+    "MISS": 36,
+    "HIT": 32
+  },
+  "results": [
+    {
+      "operation": "Create distinct packages",
+      "concurrency": 16,
+      "samples": 1024,
+      "p50": 48.706,
+      "p95": 73.706,
+      "max": 98.461,
+      "wallMs": 3285.442
+    },
+    {
+      "operation": "First 100 packages",
+      "concurrency": 1,
+      "samples": 20,
+      "p50": 7.758,
+      "p95": 10.788,
+      "max": 11.366,
+      "wallMs": 163.364
+    },
+    {
+      "operation": "One exact grant",
+      "concurrency": 1,
+      "samples": 20,
+      "p50": 3.434,
+      "p95": 4.222,
+      "max": 4.78,
+      "wallMs": 71.014
+    },
+    {
+      "operation": "All pages of 1024 packages",
+      "concurrency": 1,
+      "samples": 5,
+      "p50": 76.681,
+      "p95": 80.922,
+      "max": 80.922,
+      "wallMs": 384.985
+    },
+    {
+      "operation": "Different versions of one package",
+      "concurrency": 32,
+      "samples": 32,
+      "p50": 440.45,
+      "p95": 521.983,
+      "max": 554.906,
+      "wallMs": 555.202
+    },
+    {
+      "operation": "Different bytes at one version",
+      "concurrency": 32,
+      "samples": 32,
+      "p50": 53.697,
+      "p95": 54.008,
+      "max": 54.032,
+      "wallMs": 54.203
+    },
+    {
+      "operation": "Identical publication replay",
+      "concurrency": 32,
+      "samples": 32,
+      "p50": 45.154,
+      "p95": 45.525,
+      "max": 45.526,
+      "wallMs": 45.789
+    },
+    {
+      "operation": "10 MiB publish",
+      "concurrency": 1,
+      "samples": 1,
+      "p50": 245.196,
+      "p95": 245.196,
+      "max": 245.196,
+      "wallMs": 245.208
+    },
+    {
+      "operation": "10 MiB first read",
+      "concurrency": 1,
+      "samples": 1,
+      "p50": 399.24,
+      "p95": 399.24,
+      "max": 399.24,
+      "wallMs": 399.252
+    },
+    {
+      "operation": "10 MiB repeat read",
+      "concurrency": 1,
+      "samples": 12,
+      "p50": 38.629,
+      "p95": 41.445,
+      "max": 41.445,
+      "wallMs": 467.361
+    },
+    {
+      "operation": "Last 128 bytes of 10 MiB",
+      "concurrency": 1,
+      "samples": 20,
+      "p50": 18.247,
+      "p95": 25.91,
+      "max": 26.096,
+      "wallMs": 413.903
+    }
+  ]
+}

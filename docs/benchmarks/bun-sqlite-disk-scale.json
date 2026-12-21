@@ -1,0 +1,123 @@
+{
+  "target": "bun-sqlite-disk",
+  "date": "2026-12-21T15:52:19.035Z",
+  "client": "1.5.0",
+  "platform": "darwin",
+  "arch": "arm64",
+  "count": 1024,
+  "writers": 32,
+  "retries": 0,
+  "statuses": {
+    "200": 144,
+    "201": 1090,
+    "206": 20,
+    "403": 2,
+    "404": 1,
+    "409": 31,
+    "413": 1
+  },
+  "cache": {
+    "BYPASS": 68
+  },
+  "results": [
+    {
+      "operation": "Create distinct packages",
+      "concurrency": 16,
+      "samples": 1024,
+      "p50": 4.453,
+      "p95": 12.34,
+      "max": 48.169,
+      "wallMs": 371.64
+    },
+    {
+      "operation": "First 100 packages",
+      "concurrency": 1,
+      "samples": 20,
+      "p50": 1.916,
+      "p95": 4.545,
+      "max": 7.04,
+      "wallMs": 48.429
+    },
+    {
+      "operation": "One exact grant",
+      "concurrency": 1,
+      "samples": 20,
+      "p50": 0.795,
+      "p95": 14.337,
+      "max": 15.315,
+      "wallMs": 55.787
+    },
+    {
+      "operation": "All pages of 1024 packages",
+      "concurrency": 1,
+      "samples": 5,
+      "p50": 15.062,
+      "p95": 57.456,
+      "max": 57.456,
+      "wallMs": 114.129
+    },
+    {
+      "operation": "Different versions of one package",
+      "concurrency": 32,
+      "samples": 32,
+      "p50": 5.636,
+      "p95": 8.378,
+      "max": 8.378,
+      "wallMs": 8.67
+    },
+    {
+      "operation": "Different bytes at one version",
+      "concurrency": 32,
+      "samples": 32,
+      "p50": 2.964,
+      "p95": 3.031,
+      "max": 3.033,
+      "wallMs": 3.247
+    },
+    {
+      "operation": "Identical publication replay",
+      "concurrency": 32,
+      "samples": 32,
+      "p50": 2.211,
+      "p95": 2.233,
+      "max": 2.243,
+      "wallMs": 2.422
+    },
+    {
+      "operation": "10 MiB publish",
+      "concurrency": 1,
+      "samples": 1,
+      "p50": 69.658,
+      "p95": 69.658,
+      "max": 69.658,
+      "wallMs": 69.669
+    },
+    {
+      "operation": "10 MiB first read",
+      "concurrency": 1,
+      "samples": 1,
+      "p50": 17.882,
+      "p95": 17.882,
+      "max": 17.882,
+      "wallMs": 17.894
+    },
+    {
+      "operation": "10 MiB repeat read",
+      "concurrency": 1,
+      "samples": 12,
+      "p50": 11.626,
+      "p95": 17.879,
+      "max": 17.879,
+      "wallMs": 154.638
+    },
+    {
+      "operation": "Last 128 bytes of 10 MiB",
+      "concurrency": 1,
+      "samples": 20,
+      "p50": 5.848,
+      "p95": 8.842,
+      "max": 9.658,
+      "wallMs": 125.512
+    }
+  ]
+}

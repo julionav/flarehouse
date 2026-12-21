@@ -1,0 +1,116 @@
+{
+  "start": "2026-12-21T19:20:32.855Z",
+  "finish": "2026-12-21T19:20:45.259Z",
+  "connectTimeoutSeconds": 4,
+  "totalTimeoutSeconds": 6,
+  "samples": [
+    {
+      "site": "flarehouse",
+      "family": 4,
+      "ok": true,
+      "exit": 0,
+      "status": 200,
+      "dnsMs": 7.09,
+      "connectMs": 16.35,
+      "tlsMs": 30.09,
+      "totalMs": 50.14
+    },
+    {
+      "site": "flarehouse",
+      "family": 6,
+      "ok": false,
+      "exit": 28,
+      "status": null
+    },
+    {
+      "site": "npmjs",
+      "family": 4,
+      "ok": true,
+      "exit": 0,
+      "status": 200,
+      "dnsMs": 7.05,
+      "connectMs": 17.72,
+      "tlsMs": 34.73,
+      "totalMs": 212.6
+    },
+    {
+      "site": "npmjs",
+      "family": 6,
+      "ok": false,
+      "exit": 28,
+      "status": null
+    },
+    {
+      "site": "flarehouse",
+      "family": 4,
+      "ok": true,
+      "exit": 0,
+      "status": 200,
+      "dnsMs": 19.23,
+      "connectMs": 49.21,
+      "tlsMs": 73.13,
+      "totalMs": 93.03
+    },
+    {
+      "site": "flarehouse",
+      "family": 6,
+      "ok": false,
+      "exit": 28,
+      "status": null
+    },
+    {
+      "site": "npmjs",
+      "family": 4,
+      "ok": true,
+      "exit": 0,
+      "status": 200,
+      "dnsMs": 20.18,
+      "connectMs": 31.91,
+      "tlsMs": 58.48,
+      "totalMs": 265.6
+    },
+    {
+      "site": "npmjs",
+      "family": 6,
+      "ok": false,
+      "exit": 28,
+      "status": null
+    },
+    {
+      "site": "flarehouse",
+      "family": 4,
+      "ok": true,
+      "exit": 0,
+      "status": 200,
+      "dnsMs": 64.49,
+      "connectMs": 93.01,
+      "tlsMs": 111.97,
+      "totalMs": 130.98
+    },
+    {
+      "site": "flarehouse",
+      "family": 6,
+      "ok": false,
+      "exit": 28,
+      "status": null
+    },
+    {
+      "site": "npmjs",
+      "family": 4,
+      "ok": true,
+      "exit": 0,
+      "status": 200,
+      "dnsMs": 49.73,
+      "connectMs": 67.96,
+      "tlsMs": 85.58,
+      "totalMs": 265.46
+    },
+    {
+      "site": "npmjs",
+      "family": 6,
+      "ok": false,
+      "exit": 28,
+      "status": null
+    }
+  ]
+}

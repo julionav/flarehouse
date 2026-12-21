@@ -1,0 +1,17 @@
+{
+  "semi": false,
+  "singleQuote": true,
+  "printWidth": 110,
+  "trailingComma": "all",
+  "ignorePatterns": [
+    "dist",
+    "tmp",
+    ".wrangler",
+    ".flarehouse",
+    "node_modules",
+    "bun.lock",
+    "test-results",
+    "playwright-report",
+    "coverage"
+  ]
+}
