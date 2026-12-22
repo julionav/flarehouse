@@ -87,6 +87,4 @@ Self-hosting preview. A private Worker with R2 passed live Bun and npm installat
 
 ## License
 
-Copyright (C) 2026 Bonemma SpA
-
-Flarehouse is licensed under the [GNU Affero General Public License v3.0 only](LICENSE). You can use, modify and sell it. If you distribute it or let others use a modified version over a network, the license requires you to offer them the corresponding source.
+[MIT](LICENSE). Copyright (c) 2026 Bonemma SpA.

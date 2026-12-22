@@ -3,7 +3,7 @@ import type { Action, Format, Grant, ThemeMode } from '../domain/schemas.ts'
 import { FORMAT_META } from '../domain/formatters.ts'
 import { AlertIcon, MonitorIcon, MoonIcon, RefreshIcon, SunIcon } from './icons.ts'
 
-// If you modify Flarehouse, point this at your own source. AGPL-3.0 requires offering it to network users.
+// If you publish a modified version, point this at your own source.
 const SOURCE_URL = 'https://github.com/julionav/flarehouse'
 
 export const SourceLink = <M>(h: Html.H<M>, className: string) =>
