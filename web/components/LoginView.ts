@@ -10,7 +10,7 @@ import { Input } from 'effect/ui/kit/Input'
 import { SecretStringSchema, SessionInfoSchema, ThemeModeSchema } from '../domain/schemas.ts'
 import { SignIn } from '../services/commands.ts'
 import { AlertIcon, EyeIcon, EyeOffIcon, FlarehouseMark, LockIcon } from './icons.ts'
-import { ThemeButton } from './ui.ts'
+import { SourceLink, ThemeButton } from './ui.ts'
 
 export const LoginMessage = UiSchema.TaggedEnum({
   UpdatedToken: { token: SecretStringSchema },
@@ -177,6 +177,7 @@ export const LoginView = Html.component({
               ),
             ),
         ),
+      SourceLink(h, 'login-source'),
     )
   },
 })

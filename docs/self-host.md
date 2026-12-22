@@ -4,9 +4,11 @@ One deployment belongs to one owner. You can run the registry locally without a 
 
 ## Try it locally
 
-Use Bun 1.4.4 or later and Node 22.12 or later. In a trusted checkout run
+Use Bun 1.4.4 or later and Node 22.12 or later.
 
 ```sh
+git clone https://github.com/julionav/flarehouse.git
+cd flarehouse
 bun install --frozen-lockfile
 bun run setup
 bun run dev

@@ -8,9 +8,11 @@ The console at `/app/` lists readable packages, versions, tags, checksums, and i
 
 ## Run locally
 
-Use Bun 1.4.4+ and Node 22.12+ in a trusted checkout.
+Use Bun 1.4.4+ and Node 22.12+.
 
 ```sh
+git clone https://github.com/julionav/flarehouse.git
+cd flarehouse
 bun install --frozen-lockfile
 bun run setup
 bun run dev

@@ -37,7 +37,7 @@ export const CLOUDFLARE_STEPS: readonly DeployStep[] = [
   },
 ]
 
-const FALLBACK_PROMPT = `Set up Flarehouse, a single-owner private artifact registry, from this local checkout. If the source is missing, ask me for the trusted repository URL or archive.
+const FALLBACK_PROMPT = `Set up Flarehouse, a single-owner private artifact registry, from this local checkout. If the source is missing, clone https://github.com/julionav/flarehouse.
 
 1. Read AGENTS.md, README.md, SECURITY.md and docs/self-host.md. Use Bun >= 1.4.4 and Node 22.12+. Keep all config local to this project.
 2. Run bun install --frozen-lockfile, bun run setup, bun run build, bun run test and bun run test:local. Start bun run start on 127.0.0.1 and verify /healthz, /, /self-host.txt and /app/. Keep secrets out of chat, logs and screenshots.
