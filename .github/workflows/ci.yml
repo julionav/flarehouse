@@ -97,6 +97,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/oras"
           tar -xzf "$archive" -C "$RUNNER_TEMP/oras" oras
           echo "$RUNNER_TEMP/oras" >> "$GITHUB_PATH"
+      - name: Select Java 21
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
       - name: Show client versions
         run: |
           cargo --version
