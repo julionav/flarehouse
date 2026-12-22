@@ -64,7 +64,10 @@ test('marketing, copy self-host instructions and responsive entry to console', a
     .getByRole('button', { name: /copy self.host prompt/i })
     .first()
     .click()
+  const repository = 'https://github.com/julionav/flarehouse'
+  await expect(page.getByRole('link', { name: 'source on GitHub' })).toHaveAttribute('href', repository)
   const text = await readFile('public/self-host.txt', 'utf8')
+  expect(text).toContain(repository)
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(text.trim())
   await page.getByRole('link', { name: 'Inspect Go format' }).click()
   await expect(page.locator('#format-mount')).toHaveText('/go')
@@ -92,6 +95,7 @@ test('marketing, copy self-host instructions and responsive entry to console', a
   await proof(page, 'site-mobile-dark')
   await page.locator('a[href="/app/"]').first().click()
   await expect(page.locator('input[type=password]')).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Source code' })).toHaveAttribute('href', repository)
   await proof(page, 'login-mobile-dark')
 })
 
@@ -127,6 +131,7 @@ test('owner finds a file, issues a reader grant and revokes its active session',
   const download = await downloadResult
   expect(await readFile(await download.path(), 'utf8')).toBe('local content')
   await proof(page, 'files')
+  await expect(page.getByRole('link', { name: 'Source code' })).toBeVisible()
   await page.getByRole('link', { name: 'Tokens' }).click()
   await page.getByRole('button', { name: 'New token' }).click()
   await page.getByLabel('Token name').fill(tokenName)

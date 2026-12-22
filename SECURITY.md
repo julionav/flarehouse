@@ -41,4 +41,12 @@ Client responses are private and non-storable. The Worker may retain immutable d
 1. Revoke the affected token as owner. Rotate an exposed owner key immediately and deploy or restart. This invalidates all browser sessions. Review all existing API tokens separately, since owner rotation leaves them active.
 2. Quarantine affected consumer builds. Move compromised tags and yank affected versions. Reissue reviewed releases with new versions and update lockfiles. Consider isolating the entire deployment if storage integrity is uncertain.
 3. Preserve relevant evidence without credentials. Restore into a fresh private bucket using [the recovery steps](docs/self-host.md#recovery). Verify denied and allowed requests before enabling writers again.
-4. Report concerns privately to the installation operator or repository maintainer. Include the revision, affected format, sanitized request and observed result. Do not post secrets, private package names or private archives in a public issue. A public disclosure channel has not been designated yet.
+4. Tell the installation operator about concerns with a specific deployment. For a flaw in Flarehouse itself, follow [Reporting a vulnerability](#reporting-a-vulnerability).
+
+## Reporting a vulnerability
+
+Report flaws in Flarehouse through [GitHub private vulnerability reporting](https://github.com/julionav/flarehouse/security/advisories/new). Do not open a public issue for a suspected vulnerability.
+
+Include the revision, affected format, a sanitized request, the observed result and steps to reproduce it. Leave out secrets, private package names and private archives. Test only against your own installation.
+
+Flarehouse is a preview. Fixes land on `main`, and older revisions do not receive separate patches.

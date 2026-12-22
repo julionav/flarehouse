@@ -70,6 +70,10 @@ try {
     NUGET_HTTP_CACHE_PATH: httpCache,
     NUGET_PLUGINS_CACHE_PATH: pluginsCache,
     NUGET_SCRATCH: scratchDir,
+    // Build servers outlive this test and its temporary home. A later run could reuse a broken one.
+    DOTNET_CLI_USE_MSBUILD_SERVER: '0',
+    MSBUILDDISABLENODEREUSE: '1',
+    UseSharedCompilation: 'false',
     DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1',
     DOTNET_CLI_TELEMETRY_OPTOUT: '1',
     DOTNET_NOLOGO: '1',

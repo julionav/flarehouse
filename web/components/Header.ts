@@ -12,7 +12,7 @@ import {
   MenuIcon,
   PackageIcon,
 } from './icons.ts'
-import { ThemeButton } from './ui.ts'
+import { SourceLink, ThemeButton } from './ui.ts'
 
 export const HeaderMessage = UiSchema.TaggedEnum({
   ToggledMobileMenu: {},
@@ -87,6 +87,7 @@ export const Header = Html.component({
             ),
         ),
         h.div.class('topbar-right').children(
+          SourceLink(h, 'nav-link desktop-only'),
           h.button
             .class('btn btn-ghost btn-icon desktop-only')
             .attrs({
@@ -143,6 +144,7 @@ export const Header = Html.component({
               })
               .on('click', HeaderMessage.ClosedMobileMenu())
               .children(KeyIcon(h, 15), tokensLabel),
+            SourceLink(h, 'nav-link'),
             h.div.class('mobile-session-row').children(
               h.span.class('badge').children(session.owner ? 'Owner session' : `Token: ${session.id}`),
               h.button

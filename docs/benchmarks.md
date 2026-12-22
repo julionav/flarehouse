@@ -89,7 +89,7 @@ The [earlier range implementation](benchmarks/workerd-range-baseline.json) strea
 
 ## Reproduce
 
-Use a POSIX shell, Bun 1.4.4+ and Node 22.12+. The native suites also need npm, Cargo and Rust, Python 3 with pip, uv, Maven and a JDK, .NET SDK 9, Go, and ORAS. This run used Cargo 1.90.0, Python 3.11.11, uv 0.6.0, Maven 3.9.16, .NET SDK 9.0.202, Go 1.22.4 and ORAS 1.2.3. Set `MAVEN_BIN` or `ORAS_BIN` to trusted absolute executables when they are off PATH. Toolchains may need network access to download standard build plugins, dependencies and Chromium. Fixture publications use disposable loopback servers. Do not supply real credentials.
+Use a POSIX shell, Bun 1.4.4+ and Node 22.12+. The native suites also need npm, Cargo and Rust, Python 3 with pip, uv, Maven and JDK 21+, .NET SDK 9, Go, and ORAS. This run used Cargo 1.90.0, Python 3.11.11, uv 0.6.0, Maven 3.9.16, .NET SDK 9.0.202, Go 1.22.4 and ORAS 1.2.3. Set `MAVEN_BIN` or `ORAS_BIN` to trusted absolute executables when they are off PATH. Toolchains may need network access to download standard build plugins, dependencies and Chromium. Fixture publications use disposable loopback servers. Do not supply real credentials.
 
 ```sh
 bun install --frozen-lockfile
