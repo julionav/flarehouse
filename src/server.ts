@@ -22,25 +22,33 @@ export interface Options extends Routes {
 }
 
 const htmlPolicy =
-  "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+  "default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 const artifactPolicy = "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'"
 
-function safe(request: Request, response: Response, asset: boolean) {
+function safe(request: Request, response: Response, asset: boolean, https: boolean) {
+  const isHtmlAsset = asset && response.status < 400
   const headers = new Headers(response.headers)
   headers.set('x-content-type-options', 'nosniff')
   headers.set('x-frame-options', 'DENY')
   headers.set('referrer-policy', 'no-referrer')
   headers.set('cross-origin-resource-policy', 'same-origin')
   headers.set('permissions-policy', 'camera=(), microphone=(), geolocation=()')
-  headers.set('content-security-policy', asset ? htmlPolicy : artifactPolicy)
-  if (!asset && headers.get('cache-control') !== 'no-store') headers.set('cache-control', 'private, no-store')
+  headers.set('content-security-policy', isHtmlAsset ? htmlPolicy : artifactPolicy)
+  if (isHtmlAsset) headers.set('cross-origin-opener-policy', 'same-origin')
+  if (https) headers.set('strict-transport-security', 'max-age=31536000; includeSubDomains')
+  if (!isHtmlAsset && headers.get('cache-control') !== 'no-store')
+    headers.set('cache-control', 'private, no-store')
   return new Response(request.method === 'HEAD' ? null : response.body, { status: response.status, headers })
 }
 
 function assetPath(path: string) {
   if (path === '/') return '/site/index.html'
   if (path === '/app' || path.startsWith('/app/')) return '/web/index.html'
-  if (path === '/self-host.txt' || path === '/favicon.svg' || /^\/assets\/[a-zA-Z0-9_@.-]+$/.test(path))
+  if (
+    path === '/self-host.txt' ||
+    path === '/favicon.svg' ||
+    /^\/assets\/[a-zA-Z0-9_@-][a-zA-Z0-9_@.-]*$/.test(path)
+  )
     return path
   return undefined
 }
@@ -83,18 +91,28 @@ async function dispatch(store: Store, request: Request, options: Options) {
         .filter((g) => g.actions.includes('read'))
         .map((g) => ({ ...g, actions: ['read'] })),
     }
-    // All batch items and formats share one budget. Ignore HTTP range and validator
+    // All batch items and formats share one sticky budget. Ignore HTTP range and validator
     // headers on the RPC envelope so integrity checks always read the complete file.
     let metadataBytes = 8 * 1024 * 1024
     let downloadBytes = 16 * 1024 * 1024
     let downloads = 64
+    let reads = 256
+    let exhausted: string | null = null
+    const failBudget = (message: string): never => {
+      exhausted = message
+      throw new HttpError(413, message)
+    }
     const budget = {
+      check() {
+        if (exhausted) throw new HttpError(413, exhausted)
+      },
       metadata(size: number) {
-        if ((metadataBytes -= size) < 0) throw new HttpError(413, 'Metadata budget exceeded')
+        if (exhausted) throw new HttpError(413, exhausted)
+        if (--reads < 0 || (metadataBytes -= size) < 0) failBudget('Metadata budget exceeded')
       },
       download(size: number) {
-        if ((downloadBytes -= size) < 0 || --downloads < 0)
-          throw new HttpError(413, 'Download budget exceeded')
+        if (exhausted) throw new HttpError(413, exhausted)
+        if ((downloadBytes -= size) < 0 || --downloads < 0) failBudget('Download budget exceeded')
       },
     }
     const readRequest = new Request(request.url)
@@ -147,7 +165,12 @@ const serve = Effect.fn('Flarehouse.serve')(function* (request: Request, options
     try: () => dispatch(store, request, options),
     catch: errorResponse,
   }).pipe(Effect.match({ onSuccess: (value) => value, onFailure: (failure) => failure }))
-  return safe(request, response, Boolean(assetPath(new URL(request.url).pathname)))
+  return safe(
+    request,
+    response,
+    Boolean(assetPath(new URL(request.url).pathname)),
+    options.origin.startsWith('https://'),
+  )
 })
 
 export function createServer(store: Store) {

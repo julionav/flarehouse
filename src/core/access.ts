@@ -189,13 +189,16 @@ export class Access {
   }
   async session(sid: string): Promise<Identity> {
     if (!/^[a-zA-Z0-9_-]{43}$/.test(sid)) unauthorized()
-    const record = (await readDocument<Session>(this.store, 'sessions/' + hash(sid)))?.value
+    const key = 'sessions/' + hash(sid)
+    const record = (await readDocument<Session>(this.store, key))?.value
     if (
       !record ||
       record.until <= Date.now() ||
       !equalHashes(record.binding, hash('session:' + this.ownerKey))
-    )
+    ) {
+      if (record) await this.store.delete(key)
       unauthorized()
+    }
     if (record.id === 'owner') return owner
     const { info } = await this.lookup(record.id)
     return { id: info.id, owner: false, grants: info.grants }

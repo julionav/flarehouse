@@ -1,0 +1,723 @@
+namespace flarehouse
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Format {
+    Npm,
+    Cargo,
+    Pypi,
+    Oci,
+    Maven,
+    Nuget,
+    Go,
+    Generic,
+}
+
+pub fn format_to_str(f: Format) -> str {
+    match f {
+        .Npm => "npm",
+        .Cargo => "cargo",
+        .Pypi => "pypi",
+        .Oci => "oci",
+        .Maven => "maven",
+        .Nuget => "nuget",
+        .Go => "go",
+        .Generic => "generic",
+    }
+}
+
+pub fn format_mount(f: Format) -> str {
+    match f {
+        .Oci => "/v2",
+        _ => "/${format_to_str(f)}",
+    }
+}
+
+pub fn parse_format(s: str) -> Option<Format> {
+    if s == "npm" { return .Some(.Npm) }
+    if s == "cargo" { return .Some(.Cargo) }
+    if s == "pypi" { return .Some(.Pypi) }
+    if s == "oci" { return .Some(.Oci) }
+    if s == "maven" { return .Some(.Maven) }
+    if s == "nuget" { return .Some(.Nuget) }
+    if s == "go" { return .Some(.Go) }
+    if s == "generic" { return .Some(.Generic) }
+    .None
+}
+
+pub fn all_formats() -> Vec<Format> {
+    [.Npm, .Cargo, .Pypi, .Oci, .Maven, .Nuget, .Go, .Generic]
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Action {
+    Read,
+    Publish,
+    Manage,
+}
+
+pub fn parse_action(s: str) -> Option<Action> {
+    if s == "read" { return .Some(.Read) }
+    if s == "publish" { return .Some(.Publish) }
+    if s == "manage" { return .Some(.Manage) }
+    .None
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Grant {
+    pub format: str,
+    pub pattern: str,
+    pub actions: Vec<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TokenInfo {
+    pub id: str,
+    pub name: str,
+    pub grants: Vec<Grant>,
+    pub createdAt: str,
+    pub expiresAt: Option<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct StoredToken {
+    pub info: TokenInfo,
+    pub verifier: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Identity {
+    pub id: str,
+    pub owner: bool,
+    pub grants: Vec<Grant>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SessionRecord {
+    pub id: str,
+    pub until: i64,
+    pub binding: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FileInfo {
+    pub name: str,
+    pub size: u64,
+    pub sha256: str,
+    pub contentType: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Release {
+    pub version: str,
+    pub createdAt: str,
+    pub publisher: str,
+    pub metadataJson: str,
+    pub files: Vec<FileInfo>,
+    pub yanked: bool,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PackageInfo {
+    pub format: str,
+    pub name: str,
+    pub updatedAt: str,
+    pub tags: Vec<TagEntry>,
+    pub releases: Vec<Release>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TagEntry {
+    pub tag: str,
+    pub version: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct HttpErr {
+    pub status: u16,
+    pub message: str,
+    pub header_name: str,
+    pub header_val: str,
+}
+
+pub fn http_err(status: u16, message: str) -> HttpErr {
+    HttpErr { status, message: message.clone(), header_name: "", header_val: "" }
+}
+
+pub fn http_err_hdr(status: u16, message: str, header_name: str, header_val: str) -> HttpErr {
+    HttpErr { status, message: message.clone(), header_name: header_name.clone(), header_val: header_val.clone() }
+}
+
+pub fn pattern_matches(pattern: str, name: str) -> bool {
+    if pattern == "*" { return true }
+    if !pattern.ends_with("/*") { return pattern == name }
+    let prefix = pattern[0..(pattern.len() - 1)]
+    name.starts_with(prefix) && name.len() > prefix.len()
+}
+
+pub fn grant_matches(grant: Grant, format: str, name: str, action: str) -> bool {
+    if grant.format != "*" && grant.format != format { return false }
+    if !pattern_matches(grant.pattern, name) { return false }
+    for i in 0..grant.actions.len() {
+        if grant.actions[i] == action { return true }
+    }
+    false
+}
+
+pub fn identity_grants(identity: Identity, action: str, format: str, name: str) -> bool {
+    if identity.owner { return true }
+    for i in 0..identity.grants.len() {
+        if grant_matches(identity.grants[i], format, name, action) { return true }
+    }
+    false
+}
+
+pub fn pkg_find_tag(pkg: PackageInfo, tag: str) -> Option<str> {
+    for i in 0..pkg.tags.len() {
+        if pkg.tags[i].tag == tag { return .Some(pkg.tags[i].version.clone()) }
+    }
+    .None
+}
+
+pub fn pkg_set_tag(mut pkg: PackageInfo, tag: str, version: Option<str>) -> bool {
+    for i in 0..pkg.tags.len() {
+        if pkg.tags[i].tag == tag {
+            match version {
+                .Some(v) => {
+                    if pkg.tags[i].version == v { return false }
+                    pkg.tags[i].version = v.clone()
+                    return true
+                }
+                .None => {
+                    let next: Vec<TagEntry> = []
+                    for j in 0..pkg.tags.len() {
+                        if j != i {
+                            next.push(TagEntry { tag: pkg.tags[j].tag.clone(), version: pkg.tags[j].version.clone() })
+                        }
+                    }
+                    pkg.tags = move next
+                    return true
+                }
+            }
+        }
+    }
+    match version {
+        .Some(v) => {
+            pkg.tags.push(TagEntry { tag: tag.clone(), version: v.clone() })
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn is_reserved_segment(value: str) -> bool {
+    value == "__proto__" || value == "prototype" || value == "constructor"
+        || value == "toString" || value == "valueOf" || value == "hasOwnProperty"
+}
+
+pub fn validate_segment(value: str, label: str) -> str fails { HttpErr } {
+    if value.len() == 0 || value.len() > 256 {
+        fail http_err(400, "Invalid $label")
+    }
+    if value == "." || value == ".." || is_reserved_segment(value) {
+        fail http_err(400, "Invalid $label")
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-' || b == '@' || b == '+' || b == ':' || b == '!' || b == '~'
+        if !ok {
+            fail http_err(400, "Invalid $label")
+        }
+    }
+    value.clone()
+}
+
+pub fn validate_content_type(ct: str) -> str fails { HttpErr } {
+    if ct.len() == 0 { return "application/octet-stream" }
+    if ct.len() > 200 { fail http_err(400, "Invalid content type") }
+    for i in 0..ct.len() {
+        let b = ct.byte(i)
+        if b < 0x20u8 || b > 0x7eu8 { fail http_err(400, "Invalid content type") }
+    }
+    ct.clone()
+}
+
+pub fn validate_metadata_json(raw: str) -> str fails { HttpErr } {
+    if raw.len() == 0 { return "{}" }
+    if raw.len() > 1024 * 1024 { fail http_err(413, "Metadata exceeds size limit") }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let k = cur.kind() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid metadata JSON") } }
+    if k != .Object { fail http_err(400, "Metadata must be a JSON object") }
+    raw.clone()
+}
+
+pub fn shell_quote(s: str) -> str {
+    let safe = s.len() > 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '@' || b == '.' || b == '_' || b == '/' || b == ':' || b == '=' || b == '+' || b == '-'
+        if !ok {
+            safe = false
+            break
+        }
+    }
+    if safe { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() catch { std.Malformed { .. } => "''" }
+}
+
+pub fn validate_archive_entry_path(raw: str) -> str fails { HttpErr } {
+    if raw.len() == 0 || raw.len() > 512 { fail http_err(400, "Invalid archive entry path") }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '\\' {
+            fail http_err(400, "Unsafe archive entry path")
+        }
+    }
+    let cleaned = raw.clone()
+    while cleaned.starts_with("./") {
+        cleaned = cleaned[2..cleaned.len()].clone()
+    }
+    while cleaned.ends_with("/") && cleaned.len() > 1 {
+        cleaned = cleaned[0..(cleaned.len() - 1)].clone()
+    }
+    if cleaned.len() == 0 || cleaned.starts_with("/") {
+        fail http_err(400, "Unsafe archive entry path")
+    }
+    if cleaned.len() >= 2 && cleaned.byte(1) == ':' {
+        let c0 = cleaned.byte(0)
+        if (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') {
+            fail http_err(400, "Unsafe archive entry path")
+        }
+    }
+    let parts = cleaned.split("/")
+    for i in 0..parts.len() {
+        if parts[i].len() == 0 || parts[i] == "." || parts[i] == ".." {
+            fail http_err(400, "Archive path traversal rejected")
+        }
+    }
+    cleaned
+}
+
+pub fn validate_zip_archive_entries(entries: [zip.Entry], max_entries: u64, max_unpacked: u64) fails { HttpErr } {
+    if entries.len == 0 || entries.len > max_entries {
+        fail http_err(400, "Archive entry count out of allowed range")
+    }
+    let seen: Set<str> = Set.new()
+    let total_uncompressed: u64 = 0
+    let total_compressed: u64 = 0
+    for i in 0..entries.len {
+        let e = entries[i]
+        let clean = validate_archive_entry_path(e.path)?
+        let low = ascii_lower(clean)
+        if seen.contains(low) { fail http_err(400, "Duplicate entry in ZIP archive") }
+        let _ = seen.insert(move low)
+        let host_os = e.version_made_by >> 8u16
+        if host_os == 3u16 || host_os == 19u16 {
+            let ftype = (e.external_attrs >> 16u32) & 0xf000u32
+            if ftype != 0u32 && ftype != 0x8000u32 && ftype != 0x4000u32 {
+                fail http_err(400, "Links and devices are unsupported in ZIP files")
+            }
+        }
+        let comp = e.raw_compressed.len()
+        if e.uncompressed_size > 64 * 1024 && comp > 0 && (e.uncompressed_size / comp) > 100 {
+            fail http_err(413, "Suspicious archive compression ratio")
+        }
+        if e.uncompressed_size > max_unpacked || total_uncompressed > max_unpacked - e.uncompressed_size {
+            fail http_err(413, "Archive uncompressed size exceeds limit")
+        }
+        total_uncompressed += e.uncompressed_size
+        total_compressed += comp
+        if total_uncompressed > 64 * 1024 && total_compressed > 0 && (total_uncompressed / total_compressed) > 100 {
+            fail http_err(413, "Suspicious archive compression ratio")
+        }
+    }
+}
+
+pub fn validate_tar_link_target(entry_path: str, target: str, top_dir: str, is_hardlink: bool) -> str fails { HttpErr } {
+    if target.len() == 0 || target.len() > 512 || target.starts_with("/") {
+        fail http_err(400, "Unsafe link target in archive")
+    }
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '\\' {
+            fail http_err(400, "Unsafe link target in archive")
+        }
+    }
+    if target.len() >= 2 && target.byte(1) == ':' {
+        let c0 = target.byte(0)
+        if (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') {
+            fail http_err(400, "Unsafe link target in archive")
+        }
+    }
+    let resolved: Vec<str> = []
+    if !is_hardlink {
+        let ep = entry_path.split("/")
+        if ep.len() > 1 {
+            for i in 0..(ep.len() - 1) {
+                resolved.push(ep[i].clone())
+            }
+        }
+    }
+    let tparts = target.split("/")
+    for i in 0..tparts.len() {
+        let p = tparts[i]
+        if p.len() == 0 || p == "." { continue }
+        if p == ".." {
+            if resolved.len() <= 1 { fail http_err(400, "Archive link escapes package root") }
+            let _ = resolved.pop() catch { NotFound { .. } => "" }
+        } else {
+            resolved.push(p.clone())
+        }
+    }
+    if resolved.len() == 0 || ascii_lower(resolved[0]) != ascii_lower(top_dir) {
+        fail http_err(400, "Archive link escapes package root")
+    }
+    std.text.join(resolved, "/")
+}
+
+pub fn validate_package_name(value: str) -> str fails { HttpErr } {
+    if value.len() == 0 || value.len() > 256 {
+        fail http_err(400, "Invalid package name")
+    }
+    if value.starts_with("/") || value.ends_with("/") || value.contains("//") {
+        fail http_err(400, "Invalid package name")
+    }
+    let parts = value.split("/")
+    for i in 0..parts.len() {
+        let _ = validate_segment(parts[i], "package name")?
+    }
+    value.clone()
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let table: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        out.push_byte(table[(b >> 4).to_u64()])
+        out.push_byte(table[(b & 0x0fu8).to_u64()])
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    hex_encode(digest)
+}
+
+pub fn sha1_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha1(data)
+    hex_encode(digest)
+}
+
+pub fn sha512_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha512(data)
+    hex_encode(digest)
+}
+
+pub fn sha512_sri(data: [u8]) -> str {
+    let digest = std.crypto.sha512(data)
+    let b64 = std.enc.base64_str(digest, .Standard)
+    "sha512-$b64"
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    t.ns / 1_000_000
+}
+
+pub fn parse_iso_ms(s: str) -> Option<i64> {
+    let ts = try { std.time.parse_rfc3339(s)? } catch { std.Malformed { .. } => { return .None } }
+    .Some(ts.ns / 1_000_000)
+}
+
+pub fn random_secret() -> str needs { std.sys.Random } fails { HttpErr } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => { fail http_err(500, "Entropy unavailable") } }
+    if bytes.len() != 32 { fail http_err(500, "Entropy unavailable") }
+    let s = std.enc.base64_str(bytes, .UrlNoPad)
+    if s.len() != 43 { fail http_err(500, "Entropy unavailable") }
+    s
+}
+
+pub fn random_hex_id() -> str needs { std.sys.Random } fails { HttpErr } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => { fail http_err(500, "Entropy unavailable") } }
+    if bytes.len() != 16 { fail http_err(500, "Entropy unavailable") }
+    let s = hex_encode(bytes)
+    if s.len() != 32 { fail http_err(500, "Entropy unavailable") }
+    s
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+pub fn url_decode(s: str) -> str fails { HttpErr } {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= s.len() { fail http_err(400, "Invalid URL encoding") }
+            let .Some(hi) = hex_nibble(s.byte(i + 1)) else { fail http_err(400, "Invalid URL encoding") }
+            let .Some(lo) = hex_nibble(s.byte(i + 2)) else { fail http_err(400, "Invalid URL encoding") }
+            out.push_byte((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => { fail http_err(400, "Invalid UTF-8 in URL") } }
+}
+
+pub fn url_encode_component(s: str) -> str {
+    let table: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+    ]
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(table[(b >> 4).to_u64()])
+            out.push_byte(table[(b & 0x0fu8).to_u64()])
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn parse_query_param(query: str, key: str) -> Option<str> {
+    if query.len() == 0 { return .None }
+    let pairs = query.split("&")
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        let eq: Option<u64> = try { .Some(p.find("=")?) } catch { NotFound { .. } => .None }
+        match eq {
+            .Some(idx) => {
+                let k_raw = p[0..idx].clone()
+                let v_raw = p[(idx + 1)..p.len()].clone()
+                let k = url_decode(k_raw.replace("+", " ")) catch { HttpErr { .. } => "" }
+                if k == key {
+                    let v = url_decode(v_raw.replace("+", " ")) catch { HttpErr { .. } => "" }
+                    return .Some(v)
+                }
+            }
+            .None => {
+                let k = url_decode(p.replace("+", " ")) catch { HttpErr { .. } => "" }
+                if k == key { return .Some("") }
+            }
+        }
+    }
+    .None
+}
+
+// Pure-Blood RFC 1321 MD5 (used only for Maven .md5 checksum sidecars)
+@overflow(wrap)
+fn md5_rotl(x: u32, s: u32) -> u32 {
+    (x << s) | (x >> (32u32 - s))
+}
+
+@overflow(wrap)
+pub fn md5_hex(data: [u8]) -> str {
+    let k: [u32; 64] = [
+        0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32,
+        0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+        0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32,
+        0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+        0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32,
+        0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+        0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32,
+        0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+        0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32,
+        0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+        0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32,
+        0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+        0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32,
+        0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+        0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32,
+        0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+    ]
+    let s: [u32; 64] = [
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+    ]
+    let msg = std.bytes.Bytes.with_capacity(data.len + 72)
+    msg.push_bytes(data)
+    msg.push_byte(0x80u8)
+    while (msg.len() % 64) != 56 {
+        msg.push_byte(0u8)
+    }
+    let bit_len = data.len * 8
+    msg.push_u64_le(bit_len)
+    let buf = msg.view_of()
+
+    let a0: u32 = 0x67452301u32
+    let b0: u32 = 0xefcdab89u32
+    let c0: u32 = 0x98badcfeu32
+    let d0: u32 = 0x10325476u32
+
+    let off: u64 = 0
+    while off < buf.len {
+        let m: [u32; 16] = [0u32; 16]
+        for j in 0..16 {
+            let p = off + j * 4
+            m[j] = buf[p].to_u32()
+                | (buf[p + 1].to_u32() << 8u32)
+                | (buf[p + 2].to_u32() << 16u32)
+                | (buf[p + 3].to_u32() << 24u32)
+        }
+        let a = a0
+        let b = b0
+        let c = c0
+        let d = d0
+        for i in 0..64 {
+            let f: u32 = 0u32
+            let g: u64 = 0
+            if i < 16 {
+                f = (b & c) | ((~b) & d)
+                g = i
+            } else if i < 32 {
+                f = (d & b) | ((~d) & c)
+                g = (5 * i + 1) % 16
+            } else if i < 48 {
+                f = b ^ c ^ d
+                g = (3 * i + 5) % 16
+            } else {
+                f = c ^ (b | (~d))
+                g = (7 * i) % 16
+            }
+            let tmp = d
+            d = c
+            c = b
+            b = b + md5_rotl(a + f + k[i] + m[g], s[i])
+            a = tmp
+        }
+        a0 = a0 + a
+        b0 = b0 + b
+        c0 = c0 + c
+        d0 = d0 + d
+        off += 64
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u32_le(a0)
+    out.push_u32_le(b0)
+    out.push_u32_le(c0)
+    out.push_u32_le(d0)
+    hex_encode(out.view_of())
+}
+
+// JSON helpers for serializing PackageInfo in exact Flarehouse wire format
+pub fn json_push_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+pub fn encode_package_info_json(pkg: PackageInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"format\":")
+    json_push_str(mut out, pkg.format)
+    out.push_str(",\"name\":")
+    json_push_str(mut out, pkg.name)
+    out.push_str(",\"updatedAt\":")
+    json_push_str(mut out, pkg.updatedAt)
+    out.push_str(",\"tags\":{")
+    for i in 0..pkg.tags.len() {
+        if i > 0 { out.push_byte(',') }
+        json_push_str(mut out, pkg.tags[i].tag)
+        out.push_byte(':')
+        json_push_str(mut out, pkg.tags[i].version)
+    }
+    out.push_str("},\"releases\":[")
+    for i in 0..pkg.releases.len() {
+        if i > 0 { out.push_byte(',') }
+        let r = pkg.releases[i]
+        out.push_str("{\"version\":")
+        json_push_str(mut out, r.version)
+        out.push_str(",\"createdAt\":")
+        json_push_str(mut out, r.createdAt)
+        out.push_str(",\"publisher\":")
+        json_push_str(mut out, r.publisher)
+        out.push_str(",\"metadata\":")
+        if r.metadataJson.len() > 0 {
+            out.push_str(r.metadataJson)
+        } else {
+            out.push_str("{}")
+        }
+        out.push_str(",\"files\":[")
+        for j in 0..r.files.len() {
+            if j > 0 { out.push_byte(',') }
+            let f = r.files[j]
+            out.push_str("{\"name\":")
+            json_push_str(mut out, f.name)
+            out.push_str(",\"size\":")
+            out.push_u64(f.size)
+            out.push_str(",\"sha256\":")
+            json_push_str(mut out, f.sha256)
+            out.push_str(",\"contentType\":")
+            json_push_str(mut out, f.contentType)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+        if r.yanked {
+            out.push_str(",\"yanked\":true")
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn encode_file_info_json(f: FileInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"name\":")
+    json_push_str(mut out, f.name)
+    out.push_str(",\"size\":")
+    out.push_u64(f.size)
+    out.push_str(",\"sha256\":")
+    json_push_str(mut out, f.sha256)
+    out.push_str(",\"contentType\":")
+    json_push_str(mut out, f.contentType)
+    out.push_byte('}')
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}

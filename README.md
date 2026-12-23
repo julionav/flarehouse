@@ -2,7 +2,7 @@
 
 # Flarehouse
 
-Flarehouse is a self-hosted private package registry. Run it on **Cloudflare Workers with a private R2 bucket** or on **Bun with SQLite**. One owner controls each installation. Developers, build jobs, and AI agents use separate tokens scoped by format, package name, action, and expiry.
+Flarehouse is a self-hosted private package registry. Run it on **Cloudflare Workers with a private R2 bucket**, on **Bun with SQLite**, or as a standalone native **Blood** server (`blood/`, SQLite). One owner controls each installation. Developers, build jobs, and AI agents use separate tokens scoped by format, package name, action, and expiry.
 
 The console at `/app/` lists readable packages, versions, tags, checksums, and install commands. Authorized maintainers can move tags or yank and restore releases. The owner can issue and revoke credentials. The [MCP server](docs/mcp.md) at `/mcp` gives agents read-only tools and resources. The public home page includes client examples, a permissions simulator, and a **Copy self-host prompt** button.
 
@@ -79,7 +79,7 @@ bun run bench:npm-history
 bun run bench:worker:npm-history
 ```
 
-[Cloudflare vs npmjs.org](docs/cloudflare-benchmark.md) covers live HTTPS installs, archive reads and the cost of checking grants. [Local performance and large uploads](docs/performance.md) includes the separate opt-in loopback comparison. [Verification and benchmarks](docs/benchmarks.md) covers prerequisites for all eight native suites, local measurements, and how to repeat them. [Architecture and API](docs/integration.md) describes the storage contract, failure handling, operator costs, and adapter boundary.
+[Cloudflare vs npmjs.org](docs/cloudflare-benchmark.md) covers live HTTPS installs, archive reads and the cost of checking grants. [Local performance and large uploads](docs/performance.md) includes the separate opt-in loopback comparison. [Bun/TypeScript vs Blood benchmarks](docs/blood-benchmarks.md) compares the Bun/TypeScript server against the native [Blood](blood/) server across all 8 package formats, MCP, console API, startup latency, and memory footprint. [Verification and benchmarks](docs/benchmarks.md) covers prerequisites for all eight native suites, local measurements, and how to repeat them. [Architecture and API](docs/integration.md) describes the storage contract, failure handling, operator costs, and adapter boundary.
 
 ## Project status
 

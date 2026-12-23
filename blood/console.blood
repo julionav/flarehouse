@@ -1,0 +1,346 @@
+namespace flarehouse
+
+pub struct ReqCtx {
+    pub method: http.Method,
+    pub path: str,
+    pub query: str,
+    pub origin: str,
+    pub owner_key: str,
+    pub body: Vec<u8>,
+    pub auth_hdr: Option<str>,
+    pub nuget_key: Option<str>,
+    pub origin_hdr: Option<str>,
+    pub client_hdr: Option<str>,
+    pub cookie_hdr: Option<str>,
+    pub content_type: Option<str>,
+    pub accept_hdr: Option<str>,
+    pub if_none_match: Option<str>,
+    pub range_hdr: Option<str>,
+    pub if_range: Option<str>,
+    pub content_range: Option<str>,
+}
+
+pub fn json_response(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body)
+        .with_content_type("application/json; charset=utf-8")
+}
+
+fn extract_cookie(cookie_hdr: Option<str>, name: str) -> str {
+    let .Some(hdr) = cookie_hdr else { return "" }
+    let prefix = "$name="
+    let parts = hdr.split(";")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.starts_with(prefix) {
+            return p[prefix.len()..p.len()].clone()
+        }
+    }
+    ""
+}
+
+fn encode_token_info_json(t: TokenInfo) -> str {
+    std.json.encode(t)
+}
+
+fn encode_create_token_json(res: CreateTokenResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"token\":")
+    json_push_str(mut out, res.token)
+    out.push_str(",\"info\":")
+    out.push_str(encode_token_info_json(res.info))
+    out.push_byte('}')
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+fn encode_tokens_list_json(tokens: Vec<TokenInfo>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"tokens\":[")
+    for i in 0..tokens.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(encode_token_info_json(tokens[i]))
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{\"tokens\":[]}" }
+}
+
+pub fn is_valid_oci_tag(tag: str) -> bool {
+    if tag.len() == 0 || tag.len() > 128 { return false }
+    let b0 = tag.byte(0)
+    let first_ok = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || (b0 >= '0' && b0 <= '9') || b0 == '_'
+    if !first_ok { return false }
+    for i in 1..tag.len() {
+        let b = tag.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+fn is_valid_npm_dist_tag(tag: str) -> bool {
+    if tag.len() == 0 || tag.len() > 128 { return false }
+    if is_reserved_segment(tag) { return false }
+    // Semver versions cannot be dist-tags in npm
+    if (try semver.Version.parse(tag)) is .Ok(_) { return false }
+    if tag.starts_with("v") && tag.len() > 1 {
+        if (try semver.Version.parse(tag[1..tag.len()].clone())) is .Ok(_) { return false }
+    }
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+fn push_package_summary_json(mut out: std.bytes.Bytes, p: PackageInfo) {
+    out.push_str("{\"format\":")
+    json_push_str(mut out, p.format)
+    out.push_str(",\"name\":")
+    json_push_str(mut out, p.name)
+    out.push_str(",\"updatedAt\":")
+    json_push_str(mut out, p.updatedAt)
+    out.push_str(",\"tags\":{")
+    for t in 0..p.tags.len() {
+        if t > 0 { out.push_byte(',') }
+        json_push_str(mut out, p.tags[t].tag)
+        out.push_byte(':')
+        json_push_str(mut out, p.tags[t].version)
+    }
+    out.push_str("},\"releases\":[")
+    for r in 0..p.releases.len() {
+        if r > 0 { out.push_byte(',') }
+        let rel = p.releases[r]
+        out.push_str("{\"version\":")
+        json_push_str(mut out, rel.version)
+        out.push_str(",\"createdAt\":")
+        json_push_str(mut out, rel.createdAt)
+        out.push_str(",\"publisher\":")
+        json_push_str(mut out, rel.publisher)
+        out.push_str(",\"metadata\":{},\"files\":[")
+        for f in 0..rel.files.len() {
+            if f > 0 { out.push_byte(',') }
+            out.push_str(encode_file_info_json(rel.files[f]))
+        }
+        out.push_byte(']')
+        if rel.yanked {
+            out.push_str(",\"yanked\":true")
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+fn validate_catalog_cursor(cursor: str, user: Identity) -> str fails { HttpErr } {
+    let slash: Option<u64> = try { .Some(cursor.find("/")?) } catch { NotFound { .. } => .None }
+    let .Some(idx) = slash else { fail http_err(400, "Invalid package cursor") }
+    let fmt_s = cursor[0..idx].clone()
+    let name = cursor[(idx + 1)..cursor.len()].clone()
+    if parse_format(fmt_s) is .None { fail http_err(400, "Invalid package cursor") }
+    let valid_name = validate_package_name(name)?
+    if !identity_grants(user, "read", fmt_s, valid_name) {
+        fail http_err(403, "Forbidden cursor")
+    }
+    "packages/$fmt_s/$valid_name"
+}
+
+fn handle_release_change(mut store: Store, user: Identity, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    let cur = std.json.Cursor.new(body)
+    let fmt_s = cur.opt_str("format") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid release change") } }
+    let name_s = cur.opt_str("name") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid release change") } }
+    let ver_s = cur.opt_str("version") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid release change") } }
+    let act_s = cur.opt_str("action") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid release change") } }
+    let .Some(fs) = fmt_s else { fail http_err(400, "Invalid release change") }
+    let .Some(fmt) = parse_format(fs) else { fail http_err(400, "Invalid release change") }
+    let .Some(name) = name_s else { fail http_err(400, "Invalid release change") }
+    let .Some(version) = ver_s else { fail http_err(400, "Invalid release change") }
+    let .Some(action) = act_s else { fail http_err(400, "Invalid release change") }
+
+    reg_require(user, fmt, "read", name)?
+    reg_require(user, fmt, "manage", name)?
+    let _ = validate_segment(version, "version")?
+
+    if action == "yank" || action == "restore" {
+        if fmt == .Oci { fail http_err(400, "Remove a manifest tag instead") }
+        reg_yank(mut store, user, fmt, name, version, action == "yank")?
+        return json_response(200, "{\"ok\":true}")
+    }
+    if action == "tag" || action == "untag" {
+        if fmt != .Npm && fmt != .Oci { fail http_err(400, "This format does not support tags") }
+        let tag_opt = cur.opt_str("tag") catch { std.json.Bad { .. } => { fail http_err(400, "Tag and previous target required") } }
+        let .Some(tag) = tag_opt else { fail http_err(400, "Tag and previous target required") }
+        let _ = validate_segment(tag, "tag")?
+        if fmt == .Oci && !is_valid_oci_tag(tag) {
+            fail http_err(400, "Invalid OCI tag")
+        }
+        if fmt == .Npm && !is_valid_npm_dist_tag(tag) {
+            fail http_err(400, "Invalid npm dist-tag")
+        }
+        let prev_field = cur.get_field("previous") catch { std.json.Bad { .. } => { fail http_err(400, "Tag and previous target required") } }
+        let .Some(pf) = prev_field else { fail http_err(400, "Tag and previous target required") }
+        let prev_val: Option<str> = match pf.kind() catch { std.json.Bad { .. } => { fail http_err(400, "Tag and previous target required") } } {
+            .Null => .None,
+            .Str => .Some(pf.as_str() catch { std.json.Bad { .. } => { fail http_err(400, "Tag and previous target required") } }),
+            _ => { fail http_err(400, "Tag and previous target required") }
+        }
+        if action == "untag" {
+            let matches_ver = match prev_val {
+                .Some(pv) => pv == version,
+                .None => false,
+            }
+            if !matches_ver { fail http_err(400, "Only tags on the selected release can be removed") }
+        }
+        let target: Option<str> = if action == "tag" { .Some(version) } else { .None }
+        let changes: Vec<TagChange> = [TagChange { tag, version: target, has_expected: true, expected: prev_val }]
+        reg_set_tags(mut store, user, fmt, name, changes)?
+        return json_response(200, "{\"ok\":true}")
+    }
+    fail http_err(400, "Invalid release change")
+}
+
+pub fn handle_console_api(mut store: Store, req: ReqCtx) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    let is_read = req.method == .Get || req.method == .Head
+    let mutation = !is_read
+    let secure = req.origin.starts_with("https://")
+    let cookie_name = if secure { "__Host-flarehouse" } else { "flarehouse-dev" }
+    let sid = extract_cookie(req.cookie_hdr, cookie_name)
+    let explicit = match req.auth_hdr {
+        .Some(a) => starts_with_ascii_ci(a, "bearer "),
+        .None => false,
+    }
+
+    if mutation && (!explicit || req.path == "/api/session") {
+        let orig_ok = match req.origin_hdr {
+            .Some(o) => o == req.origin,
+            .None => false,
+        }
+        let cli_ok = match req.client_hdr {
+            .Some(c) => c == "web",
+            .None => false,
+        }
+        if !orig_ok || !cli_ok {
+            fail http_err(403, "Same-origin console request required")
+        }
+    }
+
+    if req.path == "/api/session" && req.method == .Post {
+        let cur = std.json.Cursor.new(req.body)
+        let tok_opt = cur.opt_str("token") catch { std.json.Bad { .. } => { fail http_err(400, "Enter a token") } }
+        let .Some(tok) = tok_opt else { fail http_err(400, "Enter a token") }
+        let res = access_login(mut store, req.owner_key, tok)?
+        if sid.len() > 0 { access_logout(mut store, sid)? }
+        let sec_attr = if secure { "; Secure" } else { "" }
+        let set_ck = "$cookie_name=${res.sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800$sec_attr"
+        return json_response(200, std.json.encode(res.identity)).with_header("Set-Cookie", set_ck)
+    }
+    if req.path == "/api/session" && req.method == .Delete {
+        access_logout(mut store, sid)?
+        let sec_attr = if secure { "; Secure" } else { "" }
+        let set_ck = "$cookie_name=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0$sec_attr"
+        return json_response(200, "{\"ok\":true}").with_header("Set-Cookie", set_ck)
+    }
+
+    let user = if explicit {
+        let cred = extract_credentials(req.auth_hdr, .None, .None)?
+        access_identify(store, req.owner_key, cred, true)?
+    } else {
+        access_session(mut store, req.owner_key, sid)?
+    }
+
+    if req.path == "/api/session" && req.method == .Get {
+        return json_response(200, std.json.encode(user))
+    }
+
+    if req.path == "/api/tokens" || req.path.starts_with("/api/tokens/") {
+        if !user.owner { fail http_err(403, "Only the owner can manage tokens") }
+        if req.path == "/api/tokens" {
+            if req.method == .Get {
+                let tokens = access_list_tokens(store)
+                return json_response(200, encode_tokens_list_json(tokens))
+            }
+            if req.method == .Post {
+                let res = access_create_token(mut store, req.body)?
+                return json_response(201, encode_create_token_json(res))
+            }
+        } else if req.method == .Delete {
+            let id = req.path[12..req.path.len()].clone()
+            access_revoke_token(mut store, id)?
+            return json_response(200, "{\"ok\":true}")
+        }
+    }
+
+    if req.path == "/api/release" && req.method == .Put {
+        return handle_release_change(mut store, user, req.body)?
+    }
+
+    if req.path == "/api/packages" && is_read {
+        let limit: u64 = match parse_query_param(req.query, "limit") {
+            .Some(s) => {
+                let n = std.num.parse_u64(s) catch { _ => { fail http_err(400, "Invalid page size") } }
+                if n < 1 || n > 250 { fail http_err(400, "Invalid page size") }
+                n
+            }
+            .None => 100,
+        }
+        let after_key: Option<str> = match parse_query_param(req.query, "cursor") {
+            .Some(c) => if c.len() > 0 { .Some(validate_catalog_cursor(c, user)?) } else { .None },
+            .None => .None,
+        }
+        let raw_keys = store.packages.keys_view()
+        let sorted_keys: Vec<str> = Vec.with_capacity<str>(raw_keys.len)
+        for i in 0..raw_keys.len {
+            sorted_keys.push(raw_keys[i].clone())
+        }
+        sorted_keys.sort()
+
+        let out = std.bytes.Bytes.with_capacity(2048)
+        out.push_str("{\"packages\":[")
+        let emitted: u64 = 0
+        let last_key = ""
+        let next_cursor: Option<str> = .None
+        let max_page_bytes: u64 = 4 * 1024 * 1024
+
+        for i in 0..sorted_keys.len() {
+            let k = sorted_keys[i]
+            if after_key is .Some(ak) {
+                if k <= ak { continue }
+            }
+            if store.packages.get_view(k) is .Some(p) {
+                if p.releases.len() == 0 { continue }
+                if !identity_grants(user, "read", p.format, p.name) { continue }
+                if emitted >= limit || (emitted > 0 && out.len() > max_page_bytes) {
+                    next_cursor = .Some(last_key[9..last_key.len()].clone())
+                    break
+                }
+                if emitted > 0 { out.push_byte(',') }
+                push_package_summary_json(mut out, p.clone())
+                last_key = k.clone()
+                emitted += 1
+            }
+        }
+        out.push_byte(']')
+        if next_cursor is .Some(nc) {
+            out.push_str(",\"cursor\":")
+            json_push_str(mut out, nc)
+        }
+        out.push_byte('}')
+        let body = out.to_str() catch { std.Malformed { .. } => "{\"packages\":[]}" }
+        return json_response(200, move body)
+    }
+
+    if (req.path == "/api/package" || req.path == "/api/file") && is_read {
+        let .Some(fs) = parse_query_param(req.query, "format") else { fail http_err(400, "Invalid package format") }
+        let .Some(fmt) = parse_format(fs) else { fail http_err(400, "Invalid package format") }
+        let name = parse_query_param(req.query, "name") ?? ""
+        if req.path == "/api/file" {
+            let ver = parse_query_param(req.query, "version") ?? ""
+            let file = parse_query_param(req.query, "file") ?? ""
+            return reg_download(mut store, user, fmt, name, ver, file, req.if_none_match, req.range_hdr, req.if_range, req.method == .Head)?
+        }
+        let .Some(pkg) = reg_get(store, user, fmt, name)? else { fail http_err(404, "Package not found") }
+        return json_response(200, encode_package_info_json(pkg))
+    }
+
+    fail http_err(404, "Unknown API route")
+}

@@ -258,7 +258,7 @@ export function isTextLikeFile(filename: string, contentType: string, sample: Ui
     return false
   }
 
-  const inspectLen = Math.min(sample.byteLength, 4096)
+  const inspectLen = sample.byteLength
   let suspicious = 0
   for (let i = 0; i < inspectLen; i += 1) {
     const byte = sample[i]!
@@ -276,7 +276,7 @@ export function isTextLikeFile(filename: string, contentType: string, sample: Ui
   }
 
   try {
-    UTF8_FATAL_DECODER.decode(sample.subarray(0, inspectLen))
+    UTF8_FATAL_DECODER.decode(sample)
     return true
   } catch {
     return false

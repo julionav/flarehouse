@@ -96,11 +96,13 @@ export async function indexPackages(
   user: Identity,
   format: Format,
   charge?: (size: number) => void,
+  checkBudget?: () => void,
 ) {
   const rows: PackageInfo[] = []
   let bytes = 0
   const pending: Entry[] = []
   async function flush() {
+    checkBudget?.()
     const docs = await mapBounded(pending.splice(0), (entry) => record(store, entry), 2)
     for (const doc of docs)
       if (doc) {
@@ -113,6 +115,7 @@ export async function indexPackages(
       }
   }
   for await (const entry of permittedEntries(store, user, format)) {
+    checkBudget?.()
     pending.push(entry)
     if (pending.length === 4) await flush()
   }
@@ -131,13 +134,22 @@ export async function catalog(store: Store, user: Identity, params: URLSearchPar
   const packages: PackageInfo[] = []
   let last: string | undefined
   let bytes = 0
+  let rawBytes = 0
   for await (const entry of permittedEntries(store, user, undefined, after)) {
+    if (last && packages.length >= limit && !entry.key.startsWith('packages/go/')) {
+      return { packages, cursor: last }
+    }
+    if (last && entry.size !== undefined && rawBytes + entry.size > maxIndexBytes) {
+      return { packages, cursor: last }
+    }
     const doc = await record(store, entry)
     if (!doc) continue
+    rawBytes += entry.size ?? documentSize(doc)
     const releases = doc.releases.map((r) => ({ ...r, metadata: {} }))
     const summary = { ...doc, releases }
     bytes += new TextEncoder().encode(JSON.stringify(summary)).length
-    if (last && (packages.length >= limit || bytes > maxPageBytes)) return { packages, cursor: last }
+    if (last && (packages.length >= limit || bytes > maxPageBytes || rawBytes > maxIndexBytes))
+      return { packages, cursor: last }
     last = entry.key.slice(root.length)
     packages.push(summary)
   }

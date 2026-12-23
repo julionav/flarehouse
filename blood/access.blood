@@ -1,0 +1,288 @@
+namespace flarehouse
+
+pub fn owner_identity() -> Identity {
+    Identity {
+        id: "owner",
+        owner: true,
+        grants: [Grant { format: "*", pattern: "*", actions: ["read", "publish", "manage"] }],
+    }
+}
+
+pub fn unauthorized_err() -> HttpErr {
+    http_err_hdr(401, "Valid registry credentials required", "WWW-Authenticate", "Bearer realm=\"Flarehouse\"")
+}
+
+pub fn is_valid_owner_key(key: str) -> bool {
+    if key.len() < 32 || key.len() > 512 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 { return false }
+    }
+    true
+}
+
+pub fn is_hex32(s: str) -> bool {
+    if s.len() != 32 { return false }
+    for i in 0..32 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_b64url43(s: str) -> bool {
+    if s.len() != 43 { return false }
+    for i in 0..43 {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+fn equal_hashes(a: str, b: str) -> bool {
+    if a.len() != 64 || b.len() != 64 { return false }
+    std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b))
+}
+
+pub struct CreateTokenResult {
+    pub token: str,
+    pub info: TokenInfo,
+}
+
+pub fn access_create_token(mut store: Store, body: [u8]) -> CreateTokenResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    let cur = std.json.Cursor.new(body)
+    let root_k = cur.kind() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+    if root_k != .Object { fail http_err(400, "Invalid token name, grants or expiry") }
+    let fc = cur
+    while true {
+        let fld = fc.next_field() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+        let .Some(f) = fld else { break }
+        let fk = f.key_str() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+        if fk != "name" && fk != "grants" && fk != "expiresAt" {
+            fail http_err(400, "Invalid token name, grants or expiry")
+        }
+    }
+    let raw_name = cur.opt_str("name") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+    let .Some(name_s) = raw_name else { fail http_err(400, "Invalid token name, grants or expiry") }
+    let name = name_s.trim()
+    if name.len() == 0 || name.len() > 80 { fail http_err(400, "Invalid token name, grants or expiry") }
+    for ch in name.chars() {
+        if ch < 0x20u32 || (ch >= 0x7fu32 && ch <= 0x9fu32) { fail http_err(400, "Invalid name") }
+    }
+
+    let expires_at: Option<str> = match cur.opt_field("expiresAt") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } } {
+        .None => .None,
+        .Some(ef) => {
+            let k = ef.kind() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+            match k {
+                .Null => .None,
+                .Str => {
+                    let s = ef.as_str() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+                    let .Some(ms) = parse_iso_ms(s) else { fail http_err(400, "Expiry must be in the future") }
+                    if !(ms > now_ms()) { fail http_err(400, "Expiry must be in the future") }
+                    .Some(s)
+                }
+                _ => { fail http_err(400, "Invalid token name, grants or expiry") }
+            }
+        }
+    }
+
+    let grants_cur = cur.field("grants") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+    let grants: Vec<Grant> = []
+    let gc = grants_cur
+    while true {
+        let elem = gc.next_elem() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+        let .Some(ec) = elem else { break }
+        let gfc = ec
+        while true {
+            let gf = gfc.next_field() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+            let .Some(f) = gf else { break }
+            let gk = f.key_str() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+            if gk != "format" && gk != "pattern" && gk != "actions" {
+                fail http_err(400, "Invalid token name, grants or expiry")
+            }
+        }
+        let fmt_opt = ec.opt_str("format") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+        let pat_opt = ec.opt_str("pattern") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+        let .Some(fmt) = fmt_opt else { fail http_err(400, "Invalid token name, grants or expiry") }
+        let .Some(pat) = pat_opt else { fail http_err(400, "Invalid token name, grants or expiry") }
+        if fmt != "*" && parse_format(fmt) is .None {
+            fail http_err(400, "Invalid token name, grants or expiry")
+        }
+        if pat != "*" {
+            let check_pat = if pat.ends_with("/*") { pat[0..(pat.len() - 2)].clone() } else { pat.clone() }
+            let _ = validate_package_name(check_pat)?
+        }
+        let ac = ec.field("actions") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+        let acts: Vec<str> = []
+        while true {
+            let ae = ac.next_elem() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+            let .Some(a_cur) = ae else { break }
+            let a_str = a_cur.as_str() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid token name, grants or expiry") } }
+            if parse_action(a_str) is .None { fail http_err(400, "Invalid token name, grants or expiry") }
+            if !acts.contains(a_str) { acts.push(a_str) }
+        }
+        if acts.len() == 0 { fail http_err(400, "Invalid token name, grants or expiry") }
+        grants.push(Grant { format: fmt, pattern: pat, actions: move acts })
+    }
+    if grants.len() == 0 || grants.len() > 64 {
+        fail http_err(400, "Invalid token name, grants or expiry")
+    }
+
+    let id = random_hex_id()?
+    let secret = random_secret()?
+    let token = "flr_${id}_${secret}"
+    let info = TokenInfo {
+        id: id.clone(),
+        name,
+        grants: move grants,
+        createdAt: now_iso(),
+        expiresAt: expires_at,
+    }
+    let verifier = sha256_hex(std.bytes.of_str(token))
+    let record = StoredToken { info: info.clone(), verifier }
+    let ok = store_put_token(mut store, move record)?
+    if !ok { fail http_err(409, "Retry token creation") }
+    CreateTokenResult { token, info }
+}
+
+pub fn access_revoke_token(mut store: Store, id: str) needs { std.sys.Fs } fails { HttpErr } {
+    if !is_hex32(id) { fail http_err(400, "Invalid token ID") }
+    store_delete_token(mut store, id)?
+}
+
+pub fn access_list_tokens(store: Store) -> Vec<TokenInfo> {
+    let keys = store.tokens.keys_view()
+    let out = Vec.with_capacity<TokenInfo>(keys.len)
+    for i in 0..keys.len {
+        if store.tokens.get_view(keys[i]) is .Some(ct) {
+            out.push(ct.info.clone())
+        }
+    }
+    out
+}
+
+pub fn access_identify(store: Store, owner_key: str, key: str, allow_owner: bool) -> Identity needs { std.sys.Clock } fails { HttpErr } {
+    if key.len() == 0 || key.len() > 512 { fail unauthorized_err() }
+    let verifier = sha256_hex(std.bytes.of_str(key))
+    if allow_owner {
+        let owner_hash = if store.owner_hash.len() == 64 { store.owner_hash.clone() } else { sha256_hex(std.bytes.of_str(owner_key)) }
+        if equal_hashes(owner_hash, verifier) {
+            return owner_identity()
+        }
+    }
+    // Format: flr_<32 hex>_<43 b64url> = 4 + 32 + 1 + 43 = 80 chars
+    if key.len() != 80 || !key.starts_with("flr_") || key.byte(36) != '_' {
+        fail unauthorized_err()
+    }
+    let id = key[4..36].clone()
+    let secret = key[37..80].clone()
+    if !is_hex32(id) || !is_b64url43(secret) {
+        fail unauthorized_err()
+    }
+    let .Some(ct) = store.tokens.get_view(id) else { fail unauthorized_err() }
+    if !equal_hashes(ct.verifier, verifier) {
+        fail unauthorized_err()
+    }
+    if ct.expires_invalid { fail unauthorized_err() }
+    if ct.expires_ms is .Some(exp_ms) {
+        if !(exp_ms > now_ms()) { fail unauthorized_err() }
+    }
+    Identity { id: ct.info.id.clone(), owner: false, grants: ct.info.grants.clone() }
+}
+
+pub struct LoginResult {
+    pub identity: Identity,
+    pub sid: str,
+}
+
+pub fn access_login(mut store: Store, owner_key: str, key: str) -> LoginResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    let identity = access_identify(store, owner_key, key, true)?
+    let sid = random_secret()?
+    let binding = sha256_hex(std.bytes.of_str("session:$owner_key"))
+    let rec = SessionRecord {
+        id: identity.id.clone(),
+        until: now_ms() + 8 * 60 * 60 * 1000,
+        binding,
+    }
+    let sid_hash = sha256_hex(std.bytes.of_str(sid))
+    let ok = store_put_str(mut store, "sessions/$sid_hash", std.json.encode(rec), .None)?
+    if !ok { fail http_err(409, "Retry sign in") }
+    LoginResult { identity, sid }
+}
+
+pub fn access_session(mut store: Store, owner_key: str, sid: str) -> Identity needs { std.sys.Fs, std.sys.Clock } fails { HttpErr } {
+    if !is_b64url43(sid) { fail unauthorized_err() }
+    let sid_hash = sha256_hex(std.bytes.of_str(sid))
+    let skey = "sessions/$sid_hash"
+    let .Some(obj) = store_get(mut store, skey)? else { fail unauthorized_err() }
+    let rec = std.json.decode_bytes<SessionRecord>(obj.data) catch {
+        std.json.Bad { .. } => {
+            let _ = try store_delete(mut store, skey)
+            fail unauthorized_err()
+        }
+    }
+    let expected_binding = sha256_hex(std.bytes.of_str("session:$owner_key"))
+    if rec.until <= now_ms() || !equal_hashes(rec.binding, expected_binding) {
+        let _ = try store_delete(mut store, skey)
+        fail unauthorized_err()
+    }
+    if rec.id == "owner" { return owner_identity() }
+    let .Some(ct) = store.tokens.get_view(rec.id) else { fail unauthorized_err() }
+    if ct.expires_invalid { fail unauthorized_err() }
+    if ct.expires_ms is .Some(exp_ms) {
+        if !(exp_ms > now_ms()) { fail unauthorized_err() }
+    }
+    Identity { id: ct.info.id.clone(), owner: false, grants: ct.info.grants.clone() }
+}
+
+pub fn access_logout(mut store: Store, sid: str) needs { std.sys.Fs } fails { HttpErr } {
+    if is_b64url43(sid) {
+        let sid_hash = sha256_hex(std.bytes.of_str(sid))
+        store_delete(mut store, "sessions/$sid_hash")?
+    }
+}
+
+pub fn starts_with_ascii_ci(s: str, prefix_lower: str) -> bool {
+    if s.len() < prefix_lower.len() { return false }
+    for i in 0..prefix_lower.len() {
+        let b = s.byte(i)
+        let low = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if low != prefix_lower.byte(i) { return false }
+    }
+    true
+}
+
+pub fn extract_credentials(auth_hdr: Option<str>, nuget_key: Option<str>, fmt: Option<Format>) -> str fails { HttpErr } {
+    if fmt is .Some(.Nuget) {
+        if nuget_key is .Some(k) {
+            return k.clone()
+        }
+    }
+    let .Some(auth) = auth_hdr else { return "" }
+    if starts_with_ascii_ci(auth, "bearer ") {
+        return auth[7..auth.len()].clone()
+    }
+    if auth.len() < 1024 && fmt is .Some(_) && starts_with_ascii_ci(auth, "basic ") {
+        let b64 = auth[6..auth.len()].clone()
+        let decoded_bytes = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) catch {
+            std.Malformed { .. } => { fail unauthorized_err() }
+        }
+        let decoded = std.text.from_utf8(decoded_bytes) catch {
+            std.Malformed { .. } => { fail unauthorized_err() }
+        }
+        let colon: Option<u64> = try { .Some(decoded.find(":")?) } catch { NotFound { .. } => .None }
+        if colon is .Some(idx) {
+            return decoded[(idx + 1)..decoded.len()].clone()
+        }
+        return ""
+    }
+    if fmt is .Some(.Cargo) {
+        if !auth.contains(" ") {
+            return auth.clone()
+        }
+    }
+    ""
+}

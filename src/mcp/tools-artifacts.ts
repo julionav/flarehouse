@@ -272,6 +272,7 @@ export async function runVerifyIntegrity(
     2,
   )
 
+  const performedCheck = verifyContent || normalizedExpected !== null
   return formatToolSuccess({
     format: pkg.format,
     name: pkg.name,
@@ -279,7 +280,8 @@ export async function runVerifyIntegrity(
     resolvedVia,
     matchedTag,
     yanked: Boolean(release.yanked),
-    verified: verifiedEntries.every((item) => item.ok),
+    checked: performedCheck,
+    verified: performedCheck ? verifiedEntries.every((item) => item.ok) : null,
     files: verifiedEntries.map((item) => item.entry),
   })
 }

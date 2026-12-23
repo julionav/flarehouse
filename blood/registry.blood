@@ -1,0 +1,470 @@
+namespace flarehouse
+
+pub fn package_key(fmt: Format, name: str) -> str {
+    "packages/${format_to_str(fmt)}/$name"
+}
+
+pub fn blob_key(sha: str) -> str {
+    "blobs/sha256/$sha"
+}
+
+pub struct PublishFile {
+    pub name: str,
+    pub data: Vec<u8>,
+    pub content_type: str,
+}
+
+pub struct PublishInput {
+    pub name: str,
+    pub version: str,
+    pub metadata_json: str,
+    pub files: Vec<PublishFile>,
+    pub append: bool,
+    pub retag_existing: bool,
+    pub tags: Vec<TagEntry>,
+}
+
+pub struct TagChange {
+    pub tag: str,
+    pub version: Option<str>,
+    pub has_expected: bool,
+    pub expected: Option<str>,
+}
+
+pub fn reg_can(identity: Identity, fmt: Format, action: str, name: str) -> bool fails { HttpErr } {
+    let valid = validate_package_name(name)?
+    identity_grants(identity, action, format_to_str(fmt), valid)
+}
+
+pub fn reg_require(identity: Identity, fmt: Format, action: str, name: str) fails { HttpErr } {
+    if !reg_can(identity, fmt, action, name)? {
+        fail http_err(403, "Insufficient package permissions")
+    }
+}
+
+pub fn reg_get(store: Store, identity: Identity, fmt: Format, name: str) -> Option<PackageInfo> fails { HttpErr } {
+    reg_require(identity, fmt, "read", name)?
+    let key = package_key(fmt, name)
+    let .Some(doc) = store_get_pkg(store, key) else { return .None }
+    if doc.releases.len() == 0 { return .None }
+    .Some(doc)
+}
+
+pub fn reg_list(store: Store, identity: Identity, fmt: Format) -> Vec<PackageInfo> {
+    let prefix = "packages/${format_to_str(fmt)}/"
+    let fmt_s = format_to_str(fmt)
+    let keys = store.packages.keys_view()
+    let out: Vec<PackageInfo> = []
+    for i in 0..keys.len {
+        if !keys[i].starts_with(prefix) { continue }
+        if store.packages.lookup(keys[i]) is .Some(doc) {
+            if doc.releases.len() == 0 { continue }
+            if identity_grants(identity, "read", fmt_s, doc.name) {
+                out.push(doc)
+            }
+        }
+    }
+    out
+}
+
+pub fn reg_publish(mut store: Store, identity: Identity, fmt: Format, move input: PublishInput) -> Release needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    reg_require(identity, fmt, "publish", input.name)?
+    let _ = validate_segment(input.version, "version")?
+    if input.append {
+        let allow_append = match fmt {
+            .Pypi => true,
+            .Maven => true,
+            .Go => true,
+            .Generic => true,
+            _ => false,
+        }
+        if !allow_append { fail http_err(400, "Cannot extend releases") }
+    }
+    if input.files.len() == 0 || input.files.len() > 64 {
+        fail http_err(400, "Invalid file count")
+    }
+    let clean_meta = validate_metadata_json(input.metadata_json)?
+    let file_infos: Vec<FileInfo> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..input.files.len() {
+        let _ = validate_segment(input.files[i].name, "filename")?
+        if seen.contains(input.files[i].name) { fail http_err(400, "Duplicate file") }
+        let _ = seen.insert(input.files[i].name.clone())
+        let sha = sha256_hex(input.files[i].data)
+        let ct = validate_content_type(input.files[i].content_type)?
+        file_infos.push(FileInfo {
+            name: input.files[i].name.clone(),
+            size: input.files[i].data.len(),
+            sha256: sha,
+            contentType: ct,
+        })
+    }
+    let may_manage = reg_can(identity, fmt, "manage", input.name)?
+    let may_retag = input.retag_existing && may_manage
+
+    // Persist blobs and package metadata in a single SQLite transaction!
+    store_begin(mut store)?
+    let res: Result<Release, HttpErr> = try {
+        for i in 0..input.files.len() {
+            let bkey = blob_key(file_infos[i].sha256)
+            if !store_has_key(store, bkey) {
+                let _ = store_put(mut store, bkey, input.files[i].data.clone(), .None)?
+            }
+        }
+
+        let key = package_key(fmt, input.name)
+        let fmt_s = format_to_str(fmt)
+        let expected_etag = store_get_pkg_etag(store, key)
+        let doc = match store_get_pkg(store, key) {
+            .Some(p) => p,
+            .None => PackageInfo {
+                format: fmt_s.clone(),
+                name: input.name.clone(),
+                updatedAt: now_iso(),
+                tags: [],
+                releases: [],
+            },
+        }
+
+        let found_idx: Option<u64> = .None
+        for i in 0..doc.releases.len() {
+            if doc.releases[i].version == input.version {
+                found_idx = .Some(i)
+                break
+            }
+        }
+
+        let unchanged = false
+        let result_release: Release = match found_idx {
+            .Some(idx) => {
+                let added: Vec<FileInfo> = []
+                for i in 0..file_infos.len() {
+                    let f = file_infos[i]
+                    let matched = false
+                    for j in 0..doc.releases[idx].files.len() {
+                        if doc.releases[idx].files[j].name == f.name {
+                            if doc.releases[idx].files[j].sha256 != f.sha256 {
+                                fail http_err(409, "Files are immutable")
+                            }
+                            matched = true
+                            break
+                        }
+                    }
+                    if !matched { added.push(f.clone()) }
+                }
+                if !input.append && (added.len() > 0 || doc.releases[idx].files.len() != file_infos.len()) {
+                    fail http_err(409, "Version already exists")
+                }
+                if added.len() == 0 {
+                    let changed = false
+                    if input.retag_existing {
+                        for t in 0..input.tags.len() {
+                            let tag_name = input.tags[t].tag
+                            let _ = validate_segment(tag_name, "tag")?
+                            let cur = pkg_find_tag(doc, tag_name)
+                            if cur is .Some(cv) {
+                                if cv == input.version { continue }
+                            }
+                            if !may_retag {
+                                fail http_err(403, "Tagging an existing release requires manage permission")
+                            }
+                            let _ = pkg_set_tag(mut doc, tag_name, .Some(input.version.clone()))
+                            changed = true
+                        }
+                    }
+                    if !changed { unchanged = true }
+                } else {
+                    if doc.releases[idx].yanked && !may_manage {
+                        fail http_err(403, "Appending to a yanked release requires manage permission")
+                    }
+                    for a in 0..added.len() {
+                        doc.releases[idx].files.push(added[a].clone())
+                    }
+                    if clean_meta.len() > 2 && (doc.releases[idx].metadataJson.len() <= 2) {
+                        doc.releases[idx].metadataJson = clean_meta.clone()
+                    }
+                }
+                doc.releases[idx].clone()
+            }
+            .None => {
+                let rel = Release {
+                    version: input.version.clone(),
+                    createdAt: now_iso(),
+                    publisher: identity.id.clone(),
+                    metadataJson: clean_meta.clone(),
+                    files: file_infos.clone(),
+                    yanked: false,
+                }
+                for t in 0..input.tags.len() {
+                    let tag_name = input.tags[t].tag
+                    let _ = validate_segment(tag_name, "tag")?
+                    if input.tags[t].version != input.version {
+                        fail http_err(400, "Invalid release tag")
+                    }
+                    if pkg_find_tag(doc, tag_name) is .Some(prev_ver) {
+                        if prev_ver != input.version && tag_name != "latest" && !may_manage {
+                            fail http_err(403, "Moving an existing tag requires manage permission")
+                        }
+                    }
+                    let _ = pkg_set_tag(mut doc, tag_name, .Some(input.version.clone()))
+                }
+                doc.releases.push(rel.clone())
+                rel
+            }
+        }
+        if !unchanged {
+            doc.updatedAt = now_iso()
+            let committed = store_put_pkg(mut store, key, move doc, expected_etag)?
+            if !committed {
+                fail http_err_hdr(503, "Concurrent update, retry shortly", "Retry-After", "2")
+            }
+        }
+        result_release
+    }
+    match res {
+        .Ok(r) => {
+            store_commit(mut store)?
+            r
+        }
+        .Err(e) => {
+            store_rollback(mut store)
+            fail e
+        }
+    }
+}
+
+pub fn reg_set_tags(mut store: Store, identity: Identity, fmt: Format, name: str, changes: Vec<TagChange>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    reg_require(identity, fmt, "manage", name)?
+    for i in 0..changes.len() {
+        let _ = validate_segment(changes[i].tag, "tag")?
+        if changes[i].version is .Some(v) {
+            let _ = validate_segment(v, "version")?
+        }
+    }
+    if changes.len() == 0 { return }
+    let key = package_key(fmt, name)
+    let .Some(doc) = store_get_pkg(store, key) else { fail http_err(404, "Package not found") }
+    let .Some(etag) = store_get_pkg_etag(store, key) else { fail http_err(404, "Package not found") }
+    if doc.releases.len() == 0 { fail http_err(404, "Package not found") }
+    let changed = false
+    for i in 0..changes.len() {
+        let c = changes[i]
+        let current = pkg_find_tag(doc, c.tag)
+        if c.has_expected && current != c.expected {
+            fail http_err(409, "Tag changed. Refresh the package and try again.")
+        }
+        if current == c.version { continue }
+        match c.version {
+            .None => {
+                let _ = pkg_set_tag(mut doc, c.tag, .None)
+            }
+            .Some(ver) => {
+                let found_rel = false
+                let has_manifest = false
+                for r in 0..doc.releases.len() {
+                    if doc.releases[r].version == ver {
+                        found_rel = true
+                        for f in 0..doc.releases[r].files.len() {
+                            if doc.releases[r].files[f].name == "manifest" { has_manifest = true }
+                        }
+                        break
+                    }
+                }
+                if !found_rel { fail http_err(404, "Version not found") }
+                if fmt == .Oci && !has_manifest { fail http_err(400, "Only manifests can be tagged") }
+                let _ = pkg_set_tag(mut doc, c.tag, .Some(ver.clone()))
+            }
+        }
+        changed = true
+    }
+    if !changed { return }
+    doc.updatedAt = now_iso()
+    if !store_put_pkg(mut store, key, move doc, .Some(etag))? {
+        fail http_err_hdr(503, "Concurrent update, retry shortly", "Retry-After", "2")
+    }
+}
+
+pub fn reg_yank(mut store: Store, identity: Identity, fmt: Format, name: str, version: str, yanked: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    reg_require(identity, fmt, "manage", name)?
+    let key = package_key(fmt, name)
+    let .Some(doc) = store_get_pkg(store, key) else { fail http_err(404, "Version not found") }
+    let .Some(etag) = store_get_pkg_etag(store, key) else { fail http_err(404, "Version not found") }
+    let found = false
+    let changed = false
+    for i in 0..doc.releases.len() {
+        if doc.releases[i].version == version {
+            found = true
+            if doc.releases[i].yanked != yanked {
+                doc.releases[i].yanked = yanked
+                changed = true
+            }
+            break
+        }
+    }
+    if !found { fail http_err(404, "Version not found") }
+    if !changed { return }
+    doc.updatedAt = now_iso()
+    if !store_put_pkg(mut store, key, move doc, .Some(etag))? {
+        fail http_err_hdr(503, "Concurrent update, retry shortly", "Retry-After", "2")
+    }
+}
+
+pub fn etag_matches(if_none_match: Option<str>, etag: str) -> bool {
+    let .Some(hdr) = if_none_match else { return false }
+    let trimmed = hdr.trim()
+    if trimmed == "*" { return true }
+    let parts = trimmed.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        let clean = if p.starts_with("W/") { p[2..p.len()].clone() } else { p }
+        if clean == etag { return true }
+    }
+    false
+}
+
+fn parse_byte_range(range: str, size: u64) -> (u64, u64) fails { HttpErr } {
+    if !range.starts_with("bytes=") || size == 0 {
+        fail http_err_hdr(416, "Invalid range", "Content-Range", "bytes */$size")
+    }
+    let spec = range[6..range.len()].clone()
+    let dash: Option<u64> = try { .Some(spec.find("-")?) } catch { NotFound { .. } => .None }
+    let .Some(d) = dash else {
+        fail http_err_hdr(416, "Invalid range", "Content-Range", "bytes */$size")
+    }
+    let left = spec[0..d].clone()
+    let right = spec[(d + 1)..spec.len()].clone()
+    if left.len() == 0 && right.len() == 0 {
+        fail http_err_hdr(416, "Invalid range", "Content-Range", "bytes */$size")
+    }
+    let start: u64 = if left.len() > 0 {
+        std.num.parse_u64(left) catch { _ => { fail http_err_hdr(416, "Invalid range", "Content-Range", "bytes */$size") } }
+    } else {
+        let suffix = std.num.parse_u64(right) catch { _ => { fail http_err_hdr(416, "Invalid range", "Content-Range", "bytes */$size") } }
+        if suffix >= size { 0 } else { size - suffix }
+    }
+    let end: u64 = if left.len() > 0 && right.len() > 0 {
+        let r = std.num.parse_u64(right) catch { _ => { fail http_err_hdr(416, "Invalid range", "Content-Range", "bytes */$size") } }
+        if r < size { r } else { size - 1 }
+    } else {
+        size - 1
+    }
+    if start > end || start >= size {
+        fail http_err_hdr(416, "Invalid range", "Content-Range", "bytes */$size")
+    }
+    (start, end)
+}
+
+pub fn respond_cached(mut store: Store, req: ReqCtx, cache_key: str, ct: str, render_body: str) -> http.Response {
+    if store.renders.get_view(cache_key) is .Some(entry) {
+        if etag_matches(req.if_none_match, entry.etag) {
+            return http.Response.empty(304)
+                .with_header("ETag", entry.etag.clone())
+                .with_header("Cache-Control", "private, no-cache")
+        }
+        return http.Response.bytes(200, entry.body.clone())
+            .with_content_type(ct)
+            .with_header("ETag", entry.etag.clone())
+            .with_header("Cache-Control", "private, no-cache")
+    }
+    let bytes = std.bytes.of_str(render_body)
+    let etag = "\"${sha256_hex(bytes)}\""
+    store_render_put(mut store, cache_key, RenderedEntry { body: bytes.clone(), etag: etag.clone() })
+    if etag_matches(req.if_none_match, etag) {
+        return http.Response.empty(304)
+            .with_header("ETag", etag)
+            .with_header("Cache-Control", "private, no-cache")
+    }
+    http.Response.bytes(200, move bytes)
+        .with_content_type(ct)
+        .with_header("ETag", etag)
+        .with_header("Cache-Control", "private, no-cache")
+}
+
+pub fn reg_download(
+    mut store: Store,
+    identity: Identity,
+    fmt: Format,
+    name: str,
+    version: str,
+    filename: str,
+    if_none_match: Option<str>,
+    range_hdr: Option<str>,
+    if_range: Option<str>,
+    is_head: bool,
+) -> http.Response needs { std.sys.Fs } fails { HttpErr } {
+    reg_require(identity, fmt, "read", name)?
+    let _ = validate_segment(version, "version")?
+    let _ = validate_segment(filename, "filename")?
+    let key = package_key(fmt, name)
+    let found_file: Option<FileInfo> = match store.packages.get_view(key) {
+        .None => .None,
+        .Some(doc) => {
+            let res: Option<FileInfo> = .None
+            for i in 0..doc.releases.len() {
+                if doc.releases[i].version == version {
+                    for j in 0..doc.releases[i].files.len() {
+                        if doc.releases[i].files[j].name == filename {
+                            res = .Some(doc.releases[i].files[j].clone())
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+            res
+        }
+    }
+    let .Some(file) = found_file else { fail http_err(404, "Artifact not found") }
+    let etag = "\"${file.sha256}\""
+    if etag_matches(if_none_match, etag) {
+        return http.Response.empty(304)
+            .with_header("ETag", etag)
+            .with_header("X-Flarehouse-Cache", "BYPASS")
+    }
+    if is_head {
+        return http.Response.empty(200)
+            .with_content_type(file.contentType)
+            .with_header("Content-Length", "${file.size}")
+            .with_header("Content-Disposition", "attachment; filename=\"${file.name}\"")
+            .with_header("Accept-Ranges", "bytes")
+            .with_header("ETag", etag)
+            .with_header("X-Checksum-Sha256", file.sha256)
+            .with_header("X-Flarehouse-Cache", "BYPASS")
+            .with_header("Cache-Control", "private, no-store")
+    }
+    let apply_range = match range_hdr {
+        .Some(_) => match if_range {
+            .None => true,
+            .Some(ir) => ir == etag,
+        },
+        .None => false,
+    }
+    if apply_range {
+        let .Some(rh) = range_hdr else { fail http_err(500, "Range error") }
+        let (start, end) = parse_byte_range(rh, file.size)?
+        let slice_len = end - start + 1
+        let .Some(obj) = store_get_range(mut store, blob_key(file.sha256), start, slice_len)? else {
+            fail http_err(503, "Missing artifact data")
+        }
+        return http.Response.bytes(206, move obj.data)
+            .with_content_type(file.contentType)
+            .with_header("Content-Range", "bytes $start-$end/${file.size}")
+            .with_header("Content-Disposition", "attachment; filename=\"${file.name}\"")
+            .with_header("Accept-Ranges", "bytes")
+            .with_header("ETag", etag)
+            .with_header("X-Checksum-Sha256", file.sha256)
+            .with_header("X-Flarehouse-Cache", "BYPASS")
+            .with_header("Cache-Control", "private, no-store")
+    }
+    let .Some(obj) = store_get(mut store, blob_key(file.sha256))? else {
+        fail http_err(503, "Missing artifact data")
+    }
+    http.Response.bytes(200, move obj.data)
+        .with_content_type(file.contentType)
+        .with_header("Content-Disposition", "attachment; filename=\"${file.name}\"")
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("ETag", etag)
+        .with_header("X-Checksum-Sha256", file.sha256)
+        .with_header("X-Flarehouse-Cache", "BYPASS")
+        .with_header("Cache-Control", "private, no-store")
+}

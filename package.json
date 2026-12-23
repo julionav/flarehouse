@@ -21,6 +21,8 @@
     "format": "oxfmt --write",
     "format:check": "oxfmt --check",
     "bench": "bun scripts/bench.ts",
+    "bench:compare:bun": "bun scripts/bench-compare.ts --label bun-ts --cmd \"bun src/local.ts\"",
+    "bench:compare:blood": "bun scripts/bench-compare.ts --label blood --cmd \"./blood/flarehouse-blood\" --binary \"./blood/flarehouse-blood\"",
     "bench:worker:npm-history": "bun run build:web && node scripts/worker-local.mjs npm-history",
     "bench:npm-compare": "bun run build:web && bun scripts/bench/npm-compare.ts",
     "bench:npm-history": "bun scripts/bench/npm-history.ts",

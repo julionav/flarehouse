@@ -75,8 +75,8 @@ global-credential-providers = ["cargo:token"]
     snippet: `UV_PUBLISH_TOKEN="$FLAREHOUSE_TOKEN" \\
   uv publish --publish-url ${LOCAL}/pypi/legacy/ dist/*
 
-UV_DEFAULT_INDEX="http://__token__:\${FLAREHOUSE_TOKEN}@127.0.0.1:8787/pypi/simple/" \\
-  uv pip install internal-wheel`,
+# Store __token__ and $FLAREHOUSE_TOKEN in ~/.netrc (mode 600), then install:
+uv pip install --index-url ${LOCAL}/pypi/simple/ internal-wheel`,
   },
   oci: {
     id: 'oci',

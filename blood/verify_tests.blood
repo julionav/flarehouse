@@ -1,0 +1,308 @@
+namespace flarehouse
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+struct RegModelState {
+    v1_blob: u8,
+    v2_blob: u8,
+    v1_yanked: bool,
+    v2_yanked: bool,
+    tag_latest: u8,
+    tag_stable: u8,
+    immutability_broken: bool,
+}
+
+@derive(std.Eq, std.Show, Copy)
+enum RegAction {
+    PublishV1A,
+    PublishV1B,
+    PublishV2A,
+    TagLatestV1,
+    TagLatestV2,
+    TagStableV1,
+    TagStableV2,
+    UntagStable,
+    YankV1,
+    RestoreV1,
+    YankV2,
+    RestoreV2,
+}
+
+struct RegModel {
+    allow_overwrite_mutant: bool,
+}
+
+impl verify.Model<RegModelState, RegAction> for RegModel {
+    fn init(_m: RegModel, mut out: Vec<RegModelState>) {
+        out.push(RegModelState {
+            v1_blob: 0u8,
+            v2_blob: 0u8,
+            v1_yanked: false,
+            v2_yanked: false,
+            tag_latest: 0u8,
+            tag_stable: 0u8,
+            immutability_broken: false,
+        })
+    }
+
+    fn actions(_m: RegModel, _s: RegModelState, mut out: Vec<RegAction>) {
+        out.push(.PublishV1A)
+        out.push(.PublishV1B)
+        out.push(.PublishV2A)
+        out.push(.TagLatestV1)
+        out.push(.TagLatestV2)
+        out.push(.TagStableV1)
+        out.push(.TagStableV2)
+        out.push(.UntagStable)
+        out.push(.YankV1)
+        out.push(.RestoreV1)
+        out.push(.YankV2)
+        out.push(.RestoreV2)
+    }
+
+    fn step(m: RegModel, s: RegModelState, a: RegAction) -> Option<RegModelState> {
+        let next = s
+        match a {
+            .PublishV1A => {
+                if s.v1_blob == 0u8 {
+                    next.v1_blob = 1u8
+                    return .Some(next)
+                }
+                if s.v1_blob == 1u8 { return .Some(next) }
+                if m.allow_overwrite_mutant {
+                    next.v1_blob = 1u8
+                    next.immutability_broken = true
+                    return .Some(next)
+                }
+                .None
+            }
+            .PublishV1B => {
+                if s.v1_blob == 0u8 {
+                    next.v1_blob = 2u8
+                    return .Some(next)
+                }
+                if s.v1_blob == 2u8 { return .Some(next) }
+                if m.allow_overwrite_mutant {
+                    next.v1_blob = 2u8
+                    next.immutability_broken = true
+                    return .Some(next)
+                }
+                .None
+            }
+            .PublishV2A => {
+                if s.v2_blob == 0u8 {
+                    next.v2_blob = 1u8
+                    return .Some(next)
+                }
+                .Some(next)
+            }
+            .TagLatestV1 => {
+                if s.v1_blob == 0u8 { return .None }
+                next.tag_latest = 1u8
+                .Some(next)
+            }
+            .TagLatestV2 => {
+                if s.v2_blob == 0u8 { return .None }
+                next.tag_latest = 2u8
+                .Some(next)
+            }
+            .TagStableV1 => {
+                if s.v1_blob == 0u8 { return .None }
+                next.tag_stable = 1u8
+                .Some(next)
+            }
+            .TagStableV2 => {
+                if s.v2_blob == 0u8 { return .None }
+                next.tag_stable = 2u8
+                .Some(next)
+            }
+            .UntagStable => {
+                next.tag_stable = 0u8
+                .Some(next)
+            }
+            .YankV1 => {
+                if s.v1_blob == 0u8 { return .None }
+                next.v1_yanked = true
+                .Some(next)
+            }
+            .RestoreV1 => {
+                if s.v1_blob == 0u8 { return .None }
+                next.v1_yanked = false
+                .Some(next)
+            }
+            .YankV2 => {
+                if s.v2_blob == 0u8 { return .None }
+                next.v2_yanked = true
+                .Some(next)
+            }
+            .RestoreV2 => {
+                if s.v2_blob == 0u8 { return .None }
+                next.v2_yanked = false
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: RegModel, s: RegModelState, mut broken: Vec<verify.FailureId>) {
+        if s.immutability_broken {
+            broken.push(verify.FailureId.invariant("release_immutability", .Custom("overwrite")))
+        }
+        if s.tag_latest == 1u8 && s.v1_blob == 0u8 {
+            broken.push(verify.FailureId.invariant("dangling_latest_v1", .Custom("dangling_tag")))
+        }
+        if s.tag_latest == 2u8 && s.v2_blob == 0u8 {
+            broken.push(verify.FailureId.invariant("dangling_latest_v2", .Custom("dangling_tag")))
+        }
+        if s.tag_stable == 1u8 && s.v1_blob == 0u8 {
+            broken.push(verify.FailureId.invariant("dangling_stable_v1", .Custom("dangling_tag")))
+        }
+        if s.tag_stable == 2u8 && s.v2_blob == 0u8 {
+            broken.push(verify.FailureId.invariant("dangling_stable_v2", .Custom("dangling_tag")))
+        }
+        if s.v1_yanked && s.v1_blob == 0u8 {
+            broken.push(verify.FailureId.invariant("yanked_nonexistent_v1", .Custom("phantom_yank")))
+        }
+        if s.v2_yanked && s.v2_blob == 0u8 {
+            broken.push(verify.FailureId.invariant("yanked_nonexistent_v2", .Custom("phantom_yank")))
+        }
+    }
+}
+
+impl verify.Named<RegAction> for RegModel {
+    fn action_name(_m: RegModel, a: RegAction) -> str {
+        match a {
+            .PublishV1A => "publish_v1_a",
+            .PublishV1B => "publish_v1_b",
+            .PublishV2A => "publish_v2_a",
+            .TagLatestV1 => "tag_latest_v1",
+            .TagLatestV2 => "tag_latest_v2",
+            .TagStableV1 => "tag_stable_v1",
+            .TagStableV2 => "tag_stable_v2",
+            .UntagStable => "untag_stable",
+            .YankV1 => "yank_v1",
+            .RestoreV1 => "restore_v1",
+            .YankV2 => "yank_v2",
+            .RestoreV2 => "restore_v2",
+        }
+    }
+}
+
+test "verify: exhaustive state-machine proof + mutation check on release immutability and tags" {
+    let sp = verify.spec<RegModel, RegModelState, RegAction>(RegModel { allow_overwrite_mutant: false })
+    let _space = sp.explore(verify.ExploreOptions { name: "flarehouse_registry_model" })
+
+    // Mutation gate: prove that relaxing immutability IS caught by the verifier!
+    let mutant = verify.spec<RegModel, RegModelState, RegAction>(RegModel { allow_overwrite_mutant: true })
+    let found = mutant.try_explore(verify.ExploreOptions { name: "flarehouse_immutability_mutant" })
+    verify.breaks("allow_overwrite_mutant", found.verdict, verify.BreakOptions {}).assert_caught()
+}
+
+test "verify: permission pattern isolation across arbitrary prefixes and names" {
+    verify.property(verify.TrialOptions { seed: 101, trials: 500, name: "pattern_isolation" }) { mut t =>
+        let raw_prefix = t.ascii(12)
+        let suffix = t.ascii(12)
+        if raw_prefix.len() == 0 || raw_prefix.contains("*") || raw_prefix.contains("/") {
+            return true
+        }
+        let pat = "$raw_prefix/*"
+        let sibling_ok = !pattern_matches(pat, "${raw_prefix}-other/pkg")
+        let empty_ok = !pattern_matches(pat, "$raw_prefix/")
+        let exact_ok = !pattern_matches(pat, raw_prefix)
+        let child_ok = if suffix.len() > 0 { pattern_matches(pat, "$raw_prefix/$suffix") } else { true }
+        let g = Grant { format: "npm", pattern: pat, actions: ["read"] }
+        let no_escalate = !grant_matches(g, "npm", "$raw_prefix/pkg", "publish")
+            && !grant_matches(g, "npm", "$raw_prefix/pkg", "manage")
+            && !grant_matches(g, "cargo", "$raw_prefix/pkg", "read")
+        sibling_ok && empty_ok && exact_ok && child_ok && no_escalate
+    }
+}
+
+test "verify: url_encode_component / url_decode round-trip on arbitrary UTF-8" {
+    verify.property(verify.TrialOptions { seed: 202, trials: 500, name: "url_roundtrip" }) { mut t =>
+        let s = t.utf8(48)
+        let enc = url_encode_component(s)
+        let dec_res = try url_decode(enc)
+        match dec_res {
+            .Ok(d) => d == s,
+            .Err(_) => false,
+        }
+    }
+}
+
+test "verify: shell_quote always produces safe single-quoted or pure-token output" {
+    verify.property(verify.TrialOptions { seed: 303, trials: 500, name: "shell_quote_safe" }) { mut t =>
+        let s = t.utf8(40)
+        let q = shell_quote(s)
+        if q.len() == 0 { return false }
+        if q.starts_with("'") && q.ends_with("'") && q.len() >= 2 {
+            // Inside POSIX single quotes, any embedded single quote must appear as '\''
+            let inner = q[1..(q.len() - 1)].clone()
+            let clean = inner.replace("'\\''", "")
+            return !clean.contains("'")
+        }
+        for i in 0..q.len() {
+            let b = q.byte(i)
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+                || b == '@' || b == '.' || b == '_' || b == '/' || b == ':' || b == '=' || b == '+' || b == '-'
+            if !ok { return false }
+        }
+        true
+    }
+}
+
+test "verify: archive entry path and tar link confinement hold on arbitrary inputs" {
+    verify.property(verify.TrialOptions { seed: 404, trials: 500, name: "archive_confinement" }) { mut t =>
+        let raw = t.utf8(48)
+        let res = try validate_archive_entry_path(raw)
+        if res is .Ok(clean) {
+            if clean.len() == 0 || clean.starts_with("/") || clean.contains("\\") { return false }
+            let parts = clean.split("/")
+            for i in 0..parts.len() {
+                if parts[i].len() == 0 || parts[i] == "." || parts[i] == ".." { return false }
+            }
+        }
+        let target = t.utf8(32)
+        let is_hard = t.bool()
+        let lres = try validate_tar_link_target("pkg/sub/link", target, "pkg", is_hard)
+        if lres is .Ok(resolved) {
+            if resolved != "pkg" && !resolved.starts_with("pkg/") { return false }
+        }
+        true
+    }
+}
+
+test "verify: UTF-8 fuzz on extract_credentials and cargo_sparse_match never traps" {
+    verify.property(verify.TrialOptions { seed: 505, trials: 1000, name: "utf8_no_trap" }) { mut t =>
+        let auth = t.utf8(48)
+        let _ = try extract_credentials(.Some(auth.clone()), .None, .Some(.Npm))
+        let _ = try extract_credentials(.Some(auth), .None, .Some(.Cargo))
+        let p0 = t.utf8(8)
+        let p1 = t.utf8(8)
+        let p2 = t.utf8(24)
+        let _ = cargo_sparse_match([p0, p1, p2])
+        true
+    }
+}
+
+test "verify: seeded fuzz test for segment and package validation" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..50 {
+        let seg = t.utf8(24)
+        let r = try validate_segment(seg, "fuzz")
+        if r is .Ok(v) {
+            assert v.len() > 0 && v.len() <= 256
+            assert v != "." && v != ".." && !is_reserved_segment(v)
+            assert !v.contains("/") && !v.contains("\\") && !v.contains("\"") && !v.contains("'")
+        }
+    }
+}
+
+test "verify: tape fuzz on auth, paths, url and oci tag parsers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.utf8(32)
+    let _ = try extract_credentials(.Some(raw.clone()), .None, .Some(.Npm))
+    let _ = try validate_archive_entry_path(raw.clone())
+    let _ = is_valid_oci_tag(raw.clone())
+    let enc = url_encode_component(raw)
+    let dec = try url_decode(enc)
+    assert dec is .Ok(_)
+}

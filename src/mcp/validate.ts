@@ -5,7 +5,12 @@ import { JSON_RPC_ERRORS, McpRpcError } from './types.ts'
 const FORMAT_SET = new Set<string>(formats)
 const RESERVED_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor'])
 const SECRET_KEY_RE =
-  /^(?:auth|bearer|cookie|set-cookie|authorization|x-nuget-apikey)$|(?:^|[_-])(?:token|secret|password|passwd|apikey|api_key|credential|private_key|access_key)$/i
+  /^(?:auth|bearer|cookie|set-cookie|authorization|x-nuget-apikey)$|(?:^|[_-]|(?=[A-Z]))(?:token|secret|password|passwd|apikey|api[_-]?key|credential|private[_-]?key|access[_-]?key|client[_-]?secret|session[_-]?id)$/i
+const SECRET_VALUE_RE = /\b(?:flr_[a-f0-9]{32}_[A-Za-z0-9_-]{43}|owner_[A-Za-z0-9_-]{32,})\b/g
+
+function redactSecretValues(text: string): string {
+  return text.replace(SECRET_VALUE_RE, '[redacted]')
+}
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -233,7 +238,8 @@ export function sanitizeMetadata(
   if (value === null || typeof value === 'boolean') return value
   if (typeof value === 'number') return Number.isFinite(value) ? value : null
   if (typeof value === 'string') {
-    return value.length > maxStringLength ? `${value.slice(0, maxStringLength)}…` : value
+    const clean = redactSecretValues(value)
+    return clean.length > maxStringLength ? `${clean.slice(0, maxStringLength)}…` : clean
   }
   if (maxDepth <= 0) return '[truncated]'
 
@@ -264,7 +270,8 @@ export function sanitizeMetadata(
 export function extractMetadataStrings(value: unknown, out: string[], maxItems = 60, maxDepth = 3): void {
   if (out.length >= maxItems || value === null || value === undefined) return
   if (typeof value === 'string') {
-    if (value.length > 0) out.push(value.slice(0, 500))
+    const clean = redactSecretValues(value)
+    if (clean.length > 0 && clean !== '[redacted]') out.push(clean.slice(0, 500))
     return
   }
   if (maxDepth <= 0) return

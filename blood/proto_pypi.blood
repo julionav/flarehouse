@@ -1,0 +1,338 @@
+namespace flarehouse
+
+pub struct MultipartFile {
+    pub filename: str,
+    pub data: Vec<u8>,
+}
+
+pub struct MultipartData {
+    pub fields: Map<str, str>,
+    pub file: Option<MultipartFile>,
+}
+
+fn find_bytes(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.len == 0 || haystack.len < needle.len || start > haystack.len - needle.len {
+        return .None
+    }
+    let limit = haystack.len - needle.len + 1
+    let i = start
+    while i < limit {
+        let matched = true
+        for j in 0..needle.len {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn extract_boundary(ct: str) -> Option<str> {
+    let parts = ct.split(";")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        let low = ascii_lower(p)
+        if low.starts_with("boundary=") {
+            let val = p[9..p.len()].trim()
+            if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") {
+                return .Some(val[1..(val.len() - 1)].clone())
+            }
+            return .Some(val)
+        }
+    }
+    .None
+}
+
+fn extract_disp_param(disp: str, key: str) -> Option<str> {
+    let needle = "$key=\""
+    let pos: Option<u64> = try { .Some(disp.find(needle)?) } catch { NotFound { .. } => .None }
+    let .Some(idx) = pos else { return .None }
+    let start = idx + needle.len()
+    let end_pos: Option<u64> = try { .Some(disp.find_from("\"", start)?) } catch { NotFound { .. } => .None }
+    let .Some(end) = end_pos else { return .None }
+    .Some(disp[start..end].clone())
+}
+
+pub fn parse_multipart(ct_opt: Option<str>, body: [u8]) -> MultipartData fails { HttpErr } {
+    let .Some(ct) = ct_opt else { fail http_err(400, "Missing multipart content-type") }
+    let .Some(boundary) = extract_boundary(ct) else { fail http_err(400, "Missing multipart boundary") }
+    if boundary.len() == 0 || boundary.len() > 70 { fail http_err(400, "Invalid multipart boundary") }
+    let delim = std.bytes.of_str("--$boundary")
+    let crlfcrlf = std.bytes.of_str("\r\n\r\n")
+
+    let fields: Map<str, str> = Map.new()
+    let file_out: Option<MultipartFile> = .None
+    let pos: u64 = 0
+    let part_count: u64 = 0
+    let meta_bytes: u64 = 0
+    while true {
+        let .Some(b_start) = find_bytes(body, delim, pos) else { break }
+        let after = b_start + delim.len()
+        if after + 2 <= body.len && body[after] == '-' && body[after + 1] == '-' { break }
+        part_count += 1
+        if part_count > 512 { fail http_err(413, "Multipart part count exceeds limit") }
+        let hdr_start = if after + 2 <= body.len && body[after] == '\r' && body[after + 1] == '\n' { after + 2 } else { after }
+        let .Some(hdr_end) = find_bytes(body, crlfcrlf, hdr_start) else { fail http_err(400, "Malformed multipart headers") }
+        if hdr_end - hdr_start > 16 * 1024 { fail http_err(413, "Multipart header too large") }
+        let part_start = hdr_end + 4
+        let .Some(next_b) = find_bytes(body, delim, part_start) else { fail http_err(400, "Unterminated multipart part") }
+        let part_end = if next_b >= 2 && body[next_b - 2] == '\r' && body[next_b - 1] == '\n' { next_b - 2 } else { next_b }
+
+        let hdr_str = std.text.from_utf8_slice(body[hdr_start..hdr_end]) catch { std.Malformed { .. } => { fail http_err(400, "Invalid UTF-8 in multipart headers") } }
+        let lines = hdr_str.split("\r\n")
+        let field_name = ""
+        let file_name: Option<str> = .None
+        for li in 0..lines.len() {
+            let l = lines[li]
+            if ascii_lower(l).starts_with("content-disposition:") {
+                if extract_disp_param(l, "name") is .Some(n) { field_name = n }
+                file_name = extract_disp_param(l, "filename")
+            }
+        }
+        let val_len = part_end - part_start
+        match file_name {
+            .Some(fn_str) => {
+                if file_out is .Some(_) { fail http_err(400, "Multiple files in multipart upload") }
+                let vb = std.bytes.Bytes.with_capacity(val_len)
+                vb.push_bytes(body[part_start..part_end])
+                file_out = .Some(MultipartFile { filename: fn_str, data: std.bytes.Bytes.into_vec(move vb) })
+            }
+            .None => {
+                meta_bytes += val_len
+                if meta_bytes > 1024 * 1024 { fail http_err(413, "Multipart metadata exceeds limit") }
+                if field_name.len() > 0 {
+                    let v = std.text.from_utf8_slice(body[part_start..part_end]) catch { std.Malformed { .. } => { fail http_err(400, "Invalid UTF-8 in multipart field") } }
+                    fields.insert(move field_name, move v)
+                }
+            }
+        }
+        pos = next_b
+    }
+    MultipartData { fields, file: move file_out }
+}
+
+fn pypi_normalize(raw: str) -> str {
+    let low = ascii_lower(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    let prev_dash = false
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if b == '-' || b == '_' || b == '.' {
+            if !prev_dash {
+                out.push_byte('-')
+                prev_dash = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_dash = false
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => low }
+}
+
+fn pypi_render_simple_html(base: str, pkg: PackageInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<!DOCTYPE html>\n<html><head><meta name=\"pypi:repository-version\" content=\"1.1\"><title>Links for ")
+    xml.escape_text(mut out, pkg.name)
+    out.push_str("</title></head><body><h1>Links for ")
+    xml.escape_text(mut out, pkg.name)
+    out.push_str("</h1>\n")
+    let enc_pkg = url_encode_component(pkg.name)
+    for i in 0..pkg.releases.len() {
+        let r = pkg.releases[i]
+        let enc_ver = url_encode_component(r.version)
+        for j in 0..r.files.len() {
+            let f = r.files[j]
+            if f.name.ends_with(".metadata") { continue }
+            let url = "$base/packages/$enc_pkg/$enc_ver/${url_encode_component(f.name)}#sha256=${f.sha256}"
+            out.push_str("<a href=\"")
+            xml.escape_attr(mut out, url)
+            out.push_byte('"')
+            if r.yanked { out.push_str(" data-yanked=\"\"") }
+            out.push_str(">")
+            xml.escape_text(mut out, f.name)
+            out.push_str("</a><br/>\n")
+        }
+    }
+    out.push_str("</body></html>\n")
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+fn pypi_render_simple_json(base: str, pkg: PackageInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"meta\":{\"api-version\":\"1.1\"},\"name\":")
+    json_push_str(mut out, pkg.name)
+    out.push_str(",\"files\":[")
+    let first = true
+    for i in 0..pkg.releases.len() {
+        let r = pkg.releases[i]
+        for j in 0..r.files.len() {
+            let f = r.files[j]
+            if f.name.ends_with(".metadata") { continue }
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("{\"filename\":")
+            json_push_str(mut out, f.name)
+            out.push_str(",\"url\":")
+            json_push_str(mut out, "$base/packages/${pkg.name}/${r.version}/${f.name}")
+            out.push_str(",\"hashes\":{\"sha256\":")
+            json_push_str(mut out, f.sha256)
+            out.push_str("},\"yanked\":")
+            if r.yanked { out.push_str("true") } else { out.push_str("false") }
+            out.push_byte('}')
+        }
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn handle_pypi(mut store: Store, user: Identity, req: ReqCtx, base: str, sub_path: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    let is_read = req.method == .Get || req.method == .Head
+    let s1 = if sub_path.starts_with("/") { sub_path[1..sub_path.len()].clone() } else { sub_path.clone() }
+    let trimmed = if s1.ends_with("/") { s1[0..(s1.len() - 1)].clone() } else { s1 }
+    let segs: Vec<str> = if trimmed.len() == 0 { [] } else { trimmed.split("/") }
+
+    if segs.len() == 0 || (segs.len() == 1 && segs[0] == "legacy") {
+        if req.method != .Post { fail http_err_hdr(405, "Method not allowed", "Allow", "POST") }
+        let mp = parse_multipart(req.content_type, req.body)?
+        let act = mp.fields.get(":action") catch { NotFound { .. } => "" }
+        if act != "file_upload" { fail http_err(400, "Unsupported or missing :action") }
+        let raw_name = mp.fields.get("name") catch { NotFound { .. } => "" }
+        let raw_ver = mp.fields.get("version") catch { NotFound { .. } => "" }
+        if raw_name.len() == 0 || raw_ver.len() == 0 { fail http_err(400, "Missing package name or version") }
+        let canonical = pypi_normalize(raw_name)
+        reg_require(user, .Pypi, "publish", canonical)?
+        let .Some(file) = mp.file else { fail http_err(400, "Missing uploaded file") }
+
+        let declared_sha = mp.fields.get("sha256_digest") catch { NotFound { .. } => "" }
+        if declared_sha.len() > 0 {
+            let actual = sha256_hex(file.data)
+            if ascii_lower(declared_sha) != actual { fail http_err(400, "SHA-256 digest mismatch") }
+        }
+
+        let files: Vec<PublishFile> = []
+        let ct = if file.filename.ends_with(".whl") { "application/octet-stream" } else if file.filename.ends_with(".zip") { "application/zip" } else if file.filename.ends_with(".tar.gz") { "application/gzip" } else { fail http_err(400, "Unsupported distribution format") }
+        let zopts = zip.Options {
+            max_entries: 10_000,
+            max_archive_bytes: 64 * 1024 * 1024,
+            max_entry_bytes: 64 * 1024 * 1024,
+            max_inflated_bytes: 256 * 1024 * 1024,
+            max_inflate_bytes: 2 * 1024 * 1024,
+        }
+        if file.filename.ends_with(".whl") {
+            let arch = zip.Archive.from_bytes_with(file.data, zopts) catch { _ => { fail http_err(400, "Invalid wheel archive") } }
+            let entries = arch.entries()
+            validate_zip_archive_entries(entries, 10_000, 256 * 1024 * 1024)?
+            let has_wheel = false
+            let has_meta = false
+            for i in 0..entries.len {
+                if entries[i].path.ends_with(".dist-info/WHEEL") { has_wheel = true }
+                if entries[i].path.ends_with(".dist-info/METADATA") {
+                    if has_meta { fail http_err(400, "Duplicate METADATA in wheel") }
+                    has_meta = true
+                    let meta_bs = arch.bytes_at(i, zopts) catch { _ => { fail http_err(400, "Invalid wheel METADATA") } }
+                    if meta_bs.len() > 0 {
+                        files.push(PublishFile { name: "${file.filename}.metadata", data: move meta_bs, content_type: "text/plain; charset=utf-8" })
+                    }
+                }
+            }
+            if !has_wheel || !has_meta { fail http_err(400, "Wheel missing .dist-info/METADATA or WHEEL") }
+        } else if file.filename.ends_with(".zip") {
+            let arch = zip.Archive.from_bytes_with(file.data, zopts) catch { _ => { fail http_err(400, "Invalid zip sdist") } }
+            validate_zip_archive_entries(arch.entries(), 10_000, 256 * 1024 * 1024)?
+        } else if file.filename.ends_with(".tar.gz") {
+            let raw = std.compress.gzip.decompress(file.data, 64 * 1024 * 1024) catch { _ => { fail http_err(400, "Invalid sdist gzip") } }
+            let tr = tar.Reader.new()
+            tr.push(raw)
+            tr.finish()
+            let top = ""
+            let cnt: u64 = 0
+            while true {
+                let step = tr.next() catch { _ => { fail http_err(400, "Invalid sdist tar") } }
+                match step {
+                    .Entry { header } => {
+                        cnt += 1
+                        if cnt > 10_000 { fail http_err(400, "Too many sdist entries") }
+                        if header.kind == .Directory && (header.path == "." || header.path == "./") {
+                            let _ = tr.skip_data()
+                            continue
+                        }
+                        let clean = validate_archive_entry_path(header.path)?
+                        let parts = clean.split("/")
+                        if top.len() == 0 { top = parts[0].clone() }
+                        else if parts[0] != top { fail http_err(400, "sdist must have single root directory") }
+                        if header.kind == .Symlink || header.kind == .Hardlink {
+                            let _ = validate_tar_link_target(clean, header.link, top, header.kind == .Hardlink)?
+                        }
+                        let _ = tr.skip_data()
+                    }
+                    .Data { .. } => {}
+                    .EntryEnd => {}
+                    .End => { break }
+                    .NeedMore => { fail http_err(400, "Truncated sdist archive") }
+                }
+            }
+        }
+        files.push(PublishFile { name: file.filename.clone(), data: file.data, content_type: ct })
+        let input = PublishInput {
+            name: canonical,
+            version: raw_ver,
+            metadata_json: "{}",
+            files: move files,
+            append: true,
+            retag_existing: false,
+            tags: [],
+        }
+        let _ = reg_publish(mut store, user, .Pypi, move input)?
+        return json_response(200, "{\"ok\":true}")
+    }
+
+    if segs.len() == 1 && segs[0] == "simple" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let pkgs = reg_list(store, user, .Pypi)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("<!DOCTYPE html>\n<html><body>")
+        for i in 0..pkgs.len() {
+            let href = "$base/simple/${url_encode_component(pkgs[i].name)}/"
+            out.push_str("<a href=\"")
+            xml.escape_attr(mut out, href)
+            out.push_str("\">")
+            xml.escape_text(mut out, pkgs[i].name)
+            out.push_str("</a><br/>\n")
+        }
+        out.push_str("</body></html>\n")
+        let body = out.to_str() catch { std.Malformed { .. } => "" }
+        return respond_with_etag(req, body, "text/html; charset=utf-8")
+    }
+
+    if segs.len() == 2 && segs[0] == "simple" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let canonical = pypi_normalize(url_decode(segs[1])?)
+        reg_require(user, .Pypi, "read", canonical)?
+        let want_json = match req.accept_hdr {
+            .Some(a) => ascii_lower(a).contains("application/vnd.pypi.simple.v1+json"),
+            .None => false,
+        }
+        let ct = if want_json { "application/vnd.pypi.simple.v1+json" } else { "text/html; charset=utf-8" }
+        let ck = if want_json { "pypi:json:$canonical" } else { "pypi:html:$canonical" }
+        if store.renders.contains(ck) {
+            return respond_cached(mut store, req, ck, ct, "").with_header("Vary", "Accept")
+        }
+        let .Some(pkg) = reg_get(store, user, .Pypi, canonical)? else { fail http_err(404, "Package not found") }
+        let body = if want_json { pypi_render_simple_json(base, pkg) } else { pypi_render_simple_html(base, pkg) }
+        return respond_cached(mut store, req, ck, ct, body).with_header("Vary", "Accept")
+    }
+
+    if segs.len() == 4 && segs[0] == "packages" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let canonical = pypi_normalize(url_decode(segs[1])?)
+        let ver = url_decode(segs[2])?
+        let fname = url_decode(segs[3])?
+        return reg_download(mut store, user, .Pypi, canonical, ver, fname, req.if_none_match, req.range_hdr, req.if_range, req.method == .Head)?
+    }
+
+    fail http_err(404, "Not found")
+}

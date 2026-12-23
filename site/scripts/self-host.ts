@@ -37,12 +37,13 @@ export const CLOUDFLARE_STEPS: readonly DeployStep[] = [
   },
 ]
 
-const FALLBACK_PROMPT = `Set up Flarehouse, a single-owner private artifact registry, from this local checkout. If the source is missing, clone https://github.com/julionav/flarehouse.
+const FALLBACK_PROMPT = `Set up Flarehouse, a single-owner private artifact registry, from this local checkout. If the source is missing, clone https://github.com/julionav/flarehouse. Never use another repository or a similarly named npm package.
 
-1. Read AGENTS.md, README.md, SECURITY.md and docs/self-host.md. Use Bun >= 1.4.4 and Node 22.12+. Keep all config local to this project.
-2. Run bun install --frozen-lockfile, bun run setup, bun run build, bun run test and bun run test:local. Start bun run start on 127.0.0.1 and verify /healthz, /, /self-host.txt and /app/. Keep secrets out of chat, logs and screenshots.
-3. Verify local integration with bun run smoke generic npm mcp. Check the expected upload and unpacked sizes against docs/self-host.md and the target zone. For large npm packages also run bun run smoke npm-large.
-4. Before remote changes, confirm my Cloudflare account, resource names, costs and explicit permission, then follow docs/self-host.md using a fresh private R2 bucket and separate production owner secret.`
+1. Read AGENTS.md, README.md, SECURITY.md and docs/self-host.md. Inspect the checkout and lockfile. Use Bun >= 1.4.4 and Node 22.12+ with a supported native toolchain. Keep all configuration local to this project.
+2. Run bun install --frozen-lockfile, bun run setup, bun run build, bun run test and bun run test:local. Start bun run start on 127.0.0.1. Check /healthz, the landing page, /self-host.txt and /app/. Show me where to find the local owner token, never its value. Keep secrets out of chat, screenshots, logs, commits and command arguments.
+3. Verify the local integration with bun run smoke generic npm mcp. Smoke tests create their own throwaway local database. Check that the largest expected publish request and unpacked archive fit the configured budgets and the target zone. For large npm packages also run bun run smoke npm-large. Report actual results and the local console URL.
+4. Before remote changes, confirm my Cloudflare account, resource names, costs, and explicit permission to create resources and deploy. If approved, follow docs/self-host.md. Use a fresh private R2 bucket without public endpoints, a separate production owner secret and a unique Worker name. Keep the registry inaccessible until configured. Do not reuse my local token or change a global package manager config.
+5. Verify access denial before login, scoped read permissions, credential revocation, HTTPS, cache behavior and the console. Report the URL, how I can safely rotate credentials, and rollback instructions. Never publish a package or expose a bucket without explicit permission.`
 
 let cachedPrompt: PromptLoadResult | null = null
 let inflight: Promise<PromptLoadResult> | null = null

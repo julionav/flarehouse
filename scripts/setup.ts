@@ -1,6 +1,23 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomSecret } from '../src/core/access'
+
+async function ensurePrivateDir(dir: string) {
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const st = await lstat(dir)
+  if (!st.isDirectory() || st.isSymbolicLink()) {
+    throw new Error(`Refusing to use non-directory or symlink path: ${dir}`)
+  }
+  await chmod(dir, 0o700)
+}
+
+async function ensurePrivateFile(file: string) {
+  const st = await lstat(file)
+  if (!st.isFile() || st.isSymbolicLink()) {
+    throw new Error(`Refusing to use symlink or non-regular secret file: ${file}`)
+  }
+  await chmod(file, 0o600)
+}
 
 async function createOnce(file: string, contents: string) {
   try {
@@ -8,10 +25,11 @@ async function createOnce(file: string, contents: string) {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   }
+  await ensurePrivateFile(file)
 }
 
 export async function setup(dir: string) {
-  await mkdir(dir, { recursive: true, mode: 0o700 })
+  await ensurePrivateDir(dir)
   const file = join(dir, 'owner-token')
   await createOnce(file, 'owner_' + randomSecret() + '\n')
   return file
@@ -19,7 +37,7 @@ export async function setup(dir: string) {
 
 // Prepare an independent production key and unique resource names, without talking to Cloudflare.
 export async function cloudflareSetup(dir = '.flarehouse') {
-  await mkdir(dir, { recursive: true, mode: 0o700 })
+  await ensurePrivateDir(dir)
   const name = 'flarehouse-' + crypto.randomUUID().slice(0, 10)
   const deployPath = join(dir, 'deployment.json')
   const file = join(dir, 'cloudflare-secrets.json')

@@ -66,11 +66,13 @@ export const CreateTokenDialogMessage = UiSchema.TaggedEnum({
   SubmittedForm: {},
   SucceededCreate: { created: CreatedTokenSchema },
   FailedCreate: { reason: Schema.String },
+  SessionExpired: {},
 })
 
 export const CreateTokenDialogEvents = UiSchema.TaggedEnum({
   Closed: {},
   Created: { created: CreatedTokenSchema },
+  SessionExpired: {},
 })
 
 const defaultGrantRow = (index: number): GrantRowDraft => ({
@@ -143,7 +145,7 @@ export const CreateTokenDialog = Html.component({
       const next = $.model.nextRowId
       const row: GrantRowDraft =
         preset === 'ci-publish'
-          ? { rowId: `g-${next}`, format: '*', pattern: '*', actions: ['read', 'publish'] }
+          ? { rowId: `g-${next}`, format: 'npm', pattern: '@org/*', actions: ['read', 'publish'] }
           : preset === 'scoped-read'
             ? { rowId: `g-${next}`, format: 'npm', pattern: '@org/*', actions: ['read'] }
             : { rowId: `g-${next}`, format: '*', pattern: '*', actions: ['read'] }
@@ -228,7 +230,10 @@ export const CreateTokenDialog = Html.component({
         }).pipe(
           Command.match({
             onSuccess: (created) => CreateTokenDialogMessage.SucceededCreate({ created }),
-            onFailure: (err) => CreateTokenDialogMessage.FailedCreate({ reason: err.message }),
+            onFailure: (err) =>
+              err._tag === 'UnauthorizedError'
+                ? CreateTokenDialogMessage.SessionExpired()
+                : CreateTokenDialogMessage.FailedCreate({ reason: err.message }),
           }),
         ),
       )
@@ -246,6 +251,7 @@ export const CreateTokenDialog = Html.component({
         serverError: null,
       }).emit(CreateTokenDialogEvents.Created({ created })),
     FailedCreate: ($, { reason }) => $.evolve({ serverError: reason }),
+    SessionExpired: ($) => $.emit(CreateTokenDialogEvents.SessionExpired()),
   },
   view: (h, model) => {
     const busy = h.isRunning(CreateToken)

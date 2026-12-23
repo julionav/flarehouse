@@ -253,6 +253,7 @@ export const AppNoDeps = Html.component({
               }),
               h.main
                 .attr('id', 'main-content')
+                .attr('tabindex', '-1')
                 .class('main-container')
                 .children(
                   model.signOutError

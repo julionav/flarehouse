@@ -17,7 +17,7 @@ const EOCD_SIG = 0x06054b50
 const CD_SIG = 0x02014b50
 const LFH_SIG = 0x04034b50
 const MAX_COMPRESSION_RATIO = 100
-const RATIO_CHECK_MIN_SIZE = 1024 * 1024
+const RATIO_CHECK_MIN_SIZE = 64 * 1024
 const INFLATE_CHUNK_SIZE = 4096
 
 const utf8Fatal = new TextDecoder('utf-8', { fatal: true })
@@ -113,6 +113,7 @@ export async function inspectZip(
   const entries: ZipEntry[] = []
   const seenNames = new Set<string>()
   const checks: HeaderCheck[] = []
+  let totalCompressed = 0
   let totalUncompressed = 0
   let offset = 0
 
@@ -158,14 +159,15 @@ export async function inspectZip(
       throw new HttpError(400, 'Invalid UTF-8 filename in ZIP archive')
     }
     validateEntryPath(name)
-    // Read the entry type only where the originating platform declares POSIX attributes.
-    if (data[offset + 5] === 3) {
+    // Read the entry type where the originating platform declares POSIX attributes (Unix=3, macOS=19).
+    const hostOs = data[offset + 5]
+    if (hostOs === 3 || hostOs === 19) {
       const type = view.getUint16(offset + 40, true) & 0xf000
       if (type && type !== 0x8000 && type !== 0x4000)
         throw new HttpError(400, 'Links and devices are unsupported in ZIP files')
     }
 
-    const canonicalName = name.toLowerCase()
+    const canonicalName = name.normalize('NFC').toLowerCase()
     if (seenNames.has(canonicalName)) {
       throw new HttpError(400, 'Duplicate entry in ZIP archive')
     }
@@ -188,9 +190,17 @@ export async function inspectZip(
       throw new HttpError(413, 'Suspicious archive compression ratio')
     }
 
+    totalCompressed += compressedSize
     totalUncompressed += uncompressedSize
     if (totalUncompressed > unpackedLimit) {
       throw new HttpError(413, 'Archive uncompressed size exceeds limit')
+    }
+    if (
+      totalUncompressed > RATIO_CHECK_MIN_SIZE &&
+      totalCompressed > 0 &&
+      totalUncompressed / totalCompressed > MAX_COMPRESSION_RATIO
+    ) {
+      throw new HttpError(413, 'Suspicious archive compression ratio')
     }
 
     if (localHeaderOffset + 30 + nameLen > cdOffset) {

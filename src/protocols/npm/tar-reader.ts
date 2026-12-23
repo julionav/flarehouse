@@ -39,6 +39,7 @@ export class TarStreamValidator {
   private topDir: string | null = null
   private packageJsonRaw: Uint8Array | null = null
   private entryCount = 0
+  private readonly symlinks = new Set<string>()
 
   fileCount = 0
   unpackedSize = 0
@@ -91,7 +92,7 @@ export class TarStreamValidator {
     }
   }
 
-  finish(expectedName: string, expectedVersion: string): void {
+  finish(expectedName: string, expectedVersion: string): Record<string, unknown> {
     if (this.mode !== 'header' || this.headerOffset !== 0) {
       throw new HttpError(400, 'Truncated tarball archive')
     }
@@ -105,6 +106,7 @@ export class TarStreamValidator {
     if (pkgJson.name !== expectedName || pkgJson.version !== expectedVersion) {
       throw new HttpError(400, 'Tarball package.json name or version does not match published manifest')
     }
+    return pkgJson as Record<string, unknown>
   }
 
   private processHeader(block: Uint8Array): void {
@@ -124,8 +126,8 @@ export class TarStreamValidator {
     const typeCode = block[156]!
     const typeFlag = typeCode === 0 ? '0' : String.fromCharCode(typeCode)
     const headerSize = parseTarSize(block.subarray(124, 136))
-    const size =
-      this.nextPaxSize !== null && typeFlag !== 'x' && typeFlag !== 'g' ? this.nextPaxSize : headerSize
+    const isMetaHeader = typeFlag === 'x' || typeFlag === 'g' || typeFlag === 'L' || typeFlag === 'K'
+    const size = this.nextPaxSize !== null && !isMetaHeader ? this.nextPaxSize : headerSize
 
     if (!Number.isSafeInteger(size) || size < 0) {
       throw new HttpError(400, 'Invalid tar entry size')
@@ -135,15 +137,18 @@ export class TarStreamValidator {
     }
 
     const pad = (TAR_BLOCK_SIZE - (size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE
-    if (typeFlag === 'x' || typeFlag === 'g') {
-      this.startData(size, pad, typeFlag === 'x' ? 'pax' : 'none', MAX_PAX_HEADER_BYTES)
+    if (typeFlag === 'g') {
+      throw new HttpError(400, 'Global PAX headers are not supported in tarballs')
+    }
+    if (typeFlag === 'x') {
+      this.startData(size, pad, 'pax', MAX_PAX_HEADER_BYTES)
       return
     }
     if (typeFlag === 'L' || typeFlag === 'K') {
       this.startData(size, pad, typeFlag === 'L' ? 'gnu-long-name' : 'gnu-long-link', MAX_PAX_HEADER_BYTES)
       return
     }
-    if (typeFlag === '3' || typeFlag === '4' || typeFlag === '6') {
+    if (typeFlag !== '0' && typeFlag !== '7' && typeFlag !== '5' && typeFlag !== '1' && typeFlag !== '2') {
       throw new HttpError(400, 'Tarball contains forbidden special file type')
     }
 
@@ -163,22 +168,29 @@ export class TarStreamValidator {
     }
 
     const normalized = validateEntryPath(rawName)
+    const slash = normalized.indexOf('/')
+    const dir = slash > 0 ? normalized.slice(0, slash) : normalized
+    if (this.topDir === null) this.topDir = dir
+    else if (this.topDir !== dir) {
+      throw new HttpError(400, 'Tarball must contain a single top-level directory')
+    }
+
+    checkNoParentSymlink(normalized, this.symlinks)
     if (typeFlag === '1' || typeFlag === '2') {
-      validateLinkTarget(normalized, rawLink, typeFlag === '1')
+      const resolved = validateLinkTarget(normalized, rawLink, this.topDir, typeFlag === '1')
+      checkNoParentSymlink(resolved, this.symlinks)
+      if (this.symlinks.has(resolved)) {
+        throw new HttpError(400, 'Tarball contains chained symlink target')
+      }
+      if (typeFlag === '2') this.symlinks.add(normalized)
     }
 
     let capture: 'none' | 'package-json' = 'none'
     if (typeFlag === '0' || typeFlag === '7') {
       this.fileCount++
       this.unpackedSize += size
-      const slash = normalized.indexOf('/')
       if (slash <= 0 || slash === normalized.length - 1) {
         throw new HttpError(400, 'Tarball files must be inside a single top-level directory')
-      }
-      const dir = normalized.slice(0, slash)
-      if (this.topDir === null) this.topDir = dir
-      else if (this.topDir !== dir) {
-        throw new HttpError(400, 'Tarball must contain a single top-level directory')
       }
 
       const rel = normalized.slice(slash + 1)
@@ -265,8 +277,12 @@ function verifyTarChecksum(block: Uint8Array): boolean {
 
 function parseTarSize(field: Uint8Array): number {
   if ((field[0]! & 0x80) !== 0) {
+    if ((field[0]! & 0x40) !== 0) throw new HttpError(400, 'Invalid negative tar size')
     let val = field[0]! & 0x7f
-    for (let i = 1; i < field.length; i++) val = val * 256 + field[i]!
+    for (let i = 1; i < field.length; i++) {
+      val = val * 256 + field[i]!
+      if (!Number.isSafeInteger(val)) throw new HttpError(400, 'Tar entry size overflow')
+    }
     return val
   }
   const str = ASCII_DECODER.decode(field).replace(/\0.*$/, '').trim()
@@ -293,7 +309,7 @@ function readUstarPath(block: Uint8Array): string {
 }
 
 function validateEntryPath(rawPath: string): string {
-  if (rawPath.length === 0 || rawPath.includes('\0') || rawPath.includes('\\')) {
+  if (rawPath.length === 0 || /\p{Cc}/u.test(rawPath) || rawPath.includes('\\')) {
     throw new HttpError(400, 'Tarball contains invalid entry path')
   }
   let cleaned = rawPath
@@ -310,10 +326,21 @@ function validateEntryPath(rawPath: string): string {
   return cleaned
 }
 
-function validateLinkTarget(entryPath: string, target: string, isHardlink: boolean): void {
+function checkNoParentSymlink(path: string, symlinks: ReadonlySet<string>): void {
+  if (symlinks.size === 0) return
+  let idx = path.indexOf('/')
+  while (idx !== -1) {
+    if (symlinks.has(path.slice(0, idx))) {
+      throw new HttpError(400, 'Tarball entry traverses through a symlink')
+    }
+    idx = path.indexOf('/', idx + 1)
+  }
+}
+
+function validateLinkTarget(entryPath: string, target: string, topDir: string, isHardlink: boolean): string {
   if (
     target.length === 0 ||
-    target.includes('\0') ||
+    /\p{Cc}/u.test(target) ||
     target.includes('\\') ||
     target.startsWith('/') ||
     /^[a-zA-Z]:/.test(target)
@@ -331,9 +358,10 @@ function validateLinkTarget(entryPath: string, target: string, isHardlink: boole
       resolved.push(seg)
     }
   }
-  if (resolved.length === 0 || resolved[0] !== entrySegments[0]) {
+  if (resolved.length === 0 || resolved[0] !== topDir) {
     throw new HttpError(400, 'Tarball link escapes package root')
   }
+  return resolved.join('/')
 }
 
 function parsePaxHeader(data: Uint8Array): Record<string, string> {
@@ -342,18 +370,32 @@ function parsePaxHeader(data: Uint8Array): Record<string, string> {
   while (pos < data.byteLength) {
     let space = pos
     while (space < data.byteLength && data[space] !== 0x20) space++
-    if (space >= data.byteLength) break
+    if (space >= data.byteLength || space === pos) {
+      throw new HttpError(400, 'Malformed PAX header record')
+    }
     const lenStr = ASCII_DECODER.decode(data.subarray(pos, space))
-    if (!/^[0-9]+$/.test(lenStr)) break
+    if (!/^[0-9]+$/.test(lenStr)) {
+      throw new HttpError(400, 'Malformed PAX record length')
+    }
     const len = Number.parseInt(lenStr, 10)
-    if (!Number.isSafeInteger(len) || len <= space - pos + 1 || pos + len > data.byteLength) break
+    if (!Number.isSafeInteger(len) || len <= space - pos + 1 || pos + len > data.byteLength) {
+      throw new HttpError(400, 'Invalid PAX record bounds')
+    }
     const recordEnd = pos + len
-    const contentEnd = data[recordEnd - 1] === 0x0a ? recordEnd - 1 : recordEnd
-    const record = decodeUtf8(data.subarray(space + 1, contentEnd))
+    if (data[recordEnd - 1] !== 0x0a) {
+      throw new HttpError(400, 'PAX record missing trailing newline')
+    }
+    const record = decodeUtf8(data.subarray(space + 1, recordEnd - 1))
     const eq = record.indexOf('=')
-    if (eq > 0) {
-      const key = record.slice(0, eq)
-      if (key === 'path' || key === 'linkpath' || key === 'size') out[key] = record.slice(eq + 1)
+    if (eq <= 0) {
+      throw new HttpError(400, 'Malformed PAX key-value record')
+    }
+    const key = record.slice(0, eq)
+    if (key === 'path' || key === 'linkpath' || key === 'size') {
+      if (Object.hasOwn(out, key)) {
+        throw new HttpError(400, 'Duplicate PAX header attribute')
+      }
+      out[key] = record.slice(eq + 1)
     }
     pos = recordEnd
   }

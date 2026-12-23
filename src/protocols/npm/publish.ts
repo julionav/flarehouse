@@ -28,11 +28,65 @@ const PublishBodySchema = Schema.Struct({
 
 const decodePublishBody = Schema.decodeUnknownResult(PublishBodySchema)
 
+const INSTALL_HOOKS = ['preinstall', 'install', 'postinstall'] as const
+
+function stableJsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (a === null || b === null || typeof a !== typeof b) return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) if (!stableJsonEqual(a[i], b[i])) return false
+    return true
+  }
+  if (typeof a === 'object') {
+    const recA = a as Record<string, unknown>
+    const recB = b as Record<string, unknown>
+    const keysA = Object.keys(recA)
+    const keysB = Object.keys(recB)
+    if (keysA.length !== keysB.length) return false
+    for (const key of keysA) {
+      if (!Object.hasOwn(recB, key) || !stableJsonEqual(recA[key], recB[key])) return false
+    }
+    return true
+  }
+  return false
+}
+
+function verifyTarballManifestConsistency(
+  tarPkg: Record<string, unknown>,
+  manifest: Record<string, unknown>,
+): void {
+  const tarScripts = tarPkg.scripts
+  if (Predicate.isObject(tarScripts)) {
+    const manScripts = Predicate.isObject(manifest.scripts) ? manifest.scripts : undefined
+    for (const hook of INSTALL_HOOKS) {
+      const tarCmd = tarScripts[hook]
+      if (Predicate.isString(tarCmd) && tarCmd.trim().length > 0) {
+        if (!manScripts || manScripts[hook] !== tarCmd) {
+          throw new HttpError(400, 'Tarball package.json install scripts do not match published manifest')
+        }
+      }
+    }
+  }
+  for (const field of [
+    'bin',
+    'dependencies',
+    'optionalDependencies',
+    'peerDependencies',
+    'bundledDependencies',
+    'bundleDependencies',
+  ] as const) {
+    if (tarPkg[field] !== undefined && !stableJsonEqual(tarPkg[field], manifest[field])) {
+      throw new HttpError(400, `Tarball package.json ${field} does not match published manifest`)
+    }
+  }
+}
+
 function detectInstallScript(manifest: Record<string, unknown>, hasBindingGyp: boolean): boolean {
   if (hasBindingGyp || manifest.hasInstallScript === true) return true
   const scripts = manifest.scripts
   if (!Predicate.isObject(scripts)) return false
-  for (const hook of ['preinstall', 'install', 'postinstall'] as const) {
+  for (const hook of INSTALL_HOOKS) {
     const cmd = scripts[hook]
     if (Predicate.isString(cmd) && cmd.trim().length > 0) return true
   }
@@ -183,8 +237,11 @@ export async function handlePublish(
   const validated = await validateTarballAndIntegrity(tarballBytes, routeName, version, expectedDist, {
     maxUnpackedBytes: registry.unpackedLimit,
   })
+  verifyTarballManifestConsistency(validated.packageJson, manifest)
 
-  const hasInstallScript = detectInstallScript(manifest, validated.hasBindingGyp)
+  const hasInstallScript =
+    detectInstallScript(manifest, validated.hasBindingGyp) ||
+    detectInstallScript(validated.packageJson, false)
   const metadata = buildCleanMetadata(
     manifest,
     { readme: body.readme, readmeFilename: body.readmeFilename },

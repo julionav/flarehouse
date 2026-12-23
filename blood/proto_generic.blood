@@ -1,0 +1,62 @@
+namespace flarehouse
+
+pub fn handle_generic(mut store: Store, user: Identity, req: ReqCtx, sub_path: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    let trimmed = if sub_path.starts_with("/") { sub_path[1..sub_path.len()].clone() } else { sub_path.clone() }
+    if req.method == .Get && trimmed.len() == 0 {
+        let pkgs = reg_list(store, user, .Generic)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"packages\":[")
+        for i in 0..pkgs.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(encode_package_info_json(pkgs[i]))
+        }
+        out.push_str("]}")
+        let body = out.to_str() catch { std.Malformed { .. } => "{\"packages\":[]}" }
+        return json_response(200, move body)
+    }
+    let raw_parts = trimmed.split("/")
+    let parts: Vec<str> = []
+    for i in 0..raw_parts.len() {
+        parts.push(url_decode(raw_parts[i])?)
+    }
+    if req.method == .Get && parts.len() == 1 {
+        reg_require(user, .Generic, "read", parts[0])?
+        let ck = "generic:meta:${parts[0]}"
+        if store.renders.contains(ck) {
+            return respond_cached(mut store, req, ck, "application/json; charset=utf-8", "")
+        }
+        let .Some(pkg) = reg_get(store, user, .Generic, parts[0])? else {
+            fail http_err(404, "Unknown package")
+        }
+        return respond_cached(mut store, req, ck, "application/json; charset=utf-8", encode_package_info_json(pkg))
+    }
+    if parts.len() != 3 {
+        fail http_err(404, "Expected /generic/<name>/<version>/<filename>")
+    }
+    let name = parts[0].clone()
+    let version = parts[1].clone()
+    let filename = parts[2].clone()
+    if req.method == .Get || req.method == .Head {
+        return reg_download(mut store, user, .Generic, name, version, filename, req.if_none_match, req.range_hdr, req.if_range, req.method == .Head)?
+    }
+    if req.method != .Put {
+        fail http_err_hdr(405, "Method not supported", "Allow", "GET, HEAD, PUT")
+    }
+    reg_require(user, .Generic, "publish", name)?
+    let input = PublishInput {
+        name,
+        version,
+        metadata_json: "{}",
+        files: [PublishFile { name: filename.clone(), data: req.body.clone(), content_type: "application/octet-stream" }],
+        append: true,
+        retag_existing: false,
+        tags: [],
+    }
+    let rel = reg_publish(mut store, user, .Generic, move input)?
+    for i in 0..rel.files.len() {
+        if rel.files[i].name == filename {
+            return json_response(201, encode_file_info_json(rel.files[i]))
+        }
+    }
+    json_response(201, "{}")
+}

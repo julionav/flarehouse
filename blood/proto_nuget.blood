@@ -1,0 +1,270 @@
+namespace flarehouse
+
+struct NuspecMeta {
+    id: str,
+    id_lower: str,
+    version: str,
+    version_lower: str,
+    authors: str,
+    description: str,
+}
+
+fn parse_nuspec_xml(data: [u8]) -> NuspecMeta fails { HttpErr } {
+    if data.len == 0 || data.len > 512 * 1024 { fail http_err(400, "Invalid nuspec size") }
+    let raw_text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => { fail http_err(400, "Invalid UTF-8 in nuspec") } }
+    let low_text = ascii_lower(raw_text)
+    if low_text.contains("<!doctype") || low_text.contains("<!entity") {
+        fail http_err(400, "XML DTD and entity declarations are forbidden")
+    }
+    let sc = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+    let id = ""
+    let version = ""
+    let authors = ""
+    let description = ""
+    let cur_tag = ""
+    let in_metadata = false
+    while true {
+        let step = sc.next() catch { _ => { fail http_err(400, "Invalid nuspec XML") } }
+        match step {
+            .Token(tok) => {
+                match tok.kind {
+                    .StartTag => {
+                        let name = std.text.from_utf8_slice(tok.local(sc.buffer())) catch { std.Malformed { .. } => "" }
+                        let low = ascii_lower(name)
+                        if low == "metadata" { in_metadata = true }
+                        else if in_metadata { cur_tag = low }
+                    }
+                    .EndTag => {
+                        let name = std.text.from_utf8_slice(tok.local(sc.buffer())) catch { std.Malformed { .. } => "" }
+                        let low = ascii_lower(name)
+                        if low == "metadata" { in_metadata = false }
+                        if cur_tag == low { cur_tag = "" }
+                    }
+                    .Text => {
+                        if in_metadata && cur_tag.len() > 0 {
+                            let val = xml.decode(tok.content(sc.buffer())).trim()
+                            if cur_tag == "id" { id.push(val) }
+                            else if cur_tag == "version" { version.push(val) }
+                            else if cur_tag == "authors" { authors.push(val) }
+                            else if cur_tag == "description" { description.push(val) }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Eof => { break }
+            .NeedMore => { break }
+        }
+    }
+    if id.len() == 0 || version.len() == 0 {
+        fail http_err(400, "Nuspec missing id or version")
+    }
+    NuspecMeta {
+        id_lower: ascii_lower(id),
+        version_lower: ascii_lower(version),
+        id,
+        version,
+        authors,
+        description,
+    }
+}
+
+pub fn handle_nuget(mut store: Store, user: Identity, req: ReqCtx, base: str, sub_path: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    let is_read = req.method == .Get || req.method == .Head
+    let trimmed = if sub_path.starts_with("/") { sub_path[1..sub_path.len()].clone() } else { sub_path.clone() }
+    let segs: Vec<str> = if trimmed.len() == 0 { [] } else { trimmed.split("/") }
+
+    if (segs.len() == 1 && segs[0] == "index.json") || (segs.len() == 2 && segs[0] == "v3" && segs[1] == "index.json") {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_str("{\"version\":\"3.0.0\",\"resources\":[{\"@id\":")
+        json_push_str(mut out, "$base/v3-flatcontainer/")
+        out.push_str(",\"@type\":\"PackageBaseAddress/3.0.0\"},{\"@id\":")
+        json_push_str(mut out, "$base/v3/registration/")
+        out.push_str(",\"@type\":\"RegistrationsBaseUrl/3.6.0\"},{\"@id\":")
+        json_push_str(mut out, "$base/query")
+        out.push_str(",\"@type\":\"SearchQueryService/3.5.0\"},{\"@id\":")
+        json_push_str(mut out, "$base/autocomplete")
+        out.push_str(",\"@type\":\"SearchAutocompleteService/3.5.0\"},{\"@id\":")
+        json_push_str(mut out, "$base/api/v2/package")
+        out.push_str(",\"@type\":\"PackagePublish/2.0.0\"}]}")
+        let body = out.to_str() catch { std.Malformed { .. } => "{}" }
+        return respond_with_etag(req, body, "application/json; charset=utf-8")
+    }
+
+    if segs.len() == 1 && segs[0] == "query" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let q = ascii_lower(parse_query_param(req.query, "q") ?? "")
+        let pkgs = reg_list(store, user, .Nuget)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"totalHits\":")
+        let matched: Vec<PackageInfo> = []
+        for i in 0..pkgs.len() {
+            if q.len() == 0 || ascii_lower(pkgs[i].name).contains(q) { matched.push(pkgs[i].clone()) }
+        }
+        out.push_u64(matched.len())
+        out.push_str(",\"data\":[")
+        for i in 0..matched.len() {
+            if i > 0 { out.push_byte(',') }
+            let p = matched[i]
+            let ver = if p.releases.len() > 0 { p.releases[p.releases.len() - 1].version.clone() } else { "" }
+            out.push_str("{\"id\":")
+            json_push_str(mut out, p.name)
+            out.push_str(",\"version\":")
+            json_push_str(mut out, ver)
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        let body = out.to_str() catch { std.Malformed { .. } => "{\"totalHits\":0,\"data\":[]}" }
+        return json_response(200, move body)
+    }
+
+    if segs.len() == 1 && segs[0] == "autocomplete" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let q = ascii_lower(parse_query_param(req.query, "q") ?? "")
+        let pkgs = reg_list(store, user, .Nuget)
+        let ids: Vec<str> = []
+        for i in 0..pkgs.len() {
+            if q.len() == 0 || ascii_lower(pkgs[i].name).contains(q) { ids.push(pkgs[i].name.clone()) }
+        }
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"totalHits\":")
+        out.push_u64(ids.len())
+        out.push_str(",\"data\":[")
+        for i in 0..ids.len() {
+            if i > 0 { out.push_byte(',') }
+            json_push_str(mut out, ids[i])
+        }
+        out.push_str("]}")
+        let body = out.to_str() catch { std.Malformed { .. } => "{\"totalHits\":0,\"data\":[]}" }
+        return json_response(200, move body)
+    }
+
+    // Publish: PUT /api/v2/package
+    if segs.len() == 0 || (segs.len() == 3 && segs[0] == "api" && segs[1] == "v2" && segs[2] == "package") {
+        if req.method != .Put { fail http_err_hdr(405, "Method not allowed", "Allow", "PUT") }
+        let is_mp = match req.content_type {
+            .Some(ct) => ascii_lower(ct).starts_with("multipart/form-data"),
+            .None => false,
+        }
+        let nupkg: Vec<u8> = if is_mp {
+            let mp = parse_multipart(req.content_type, req.body)?
+            let .Some(f) = mp.file else { fail http_err(400, "Missing nupkg file") }
+            f.data
+        } else {
+            req.body.clone()
+        }
+        let zopts = zip.Options {
+            max_entries: 10_000,
+            max_archive_bytes: 64 * 1024 * 1024,
+            max_entry_bytes: 64 * 1024 * 1024,
+            max_inflated_bytes: 256 * 1024 * 1024,
+            max_inflate_bytes: 512 * 1024,
+        }
+        let arch = zip.Archive.from_bytes_with(nupkg, zopts) catch { _ => { fail http_err(400, "Invalid nupkg archive") } }
+        let entries = arch.entries()
+        validate_zip_archive_entries(entries, 10_000, 256 * 1024 * 1024)?
+        let nuspec_bytes: Option<Vec<u8>> = .None
+        for i in 0..entries.len {
+            let ep = entries[i].path
+            if !ep.contains("/") && ascii_lower(ep).ends_with(".nuspec") {
+                if nuspec_bytes is .Some(_) { fail http_err(400, "Multiple .nuspec files in nupkg") }
+                let bs = arch.bytes_at(i, zopts) catch { _ => { fail http_err(400, "Failed to read nuspec") } }
+                nuspec_bytes = .Some(bs)
+            }
+        }
+        let .Some(nb) = nuspec_bytes else { fail http_err(400, "Missing .nuspec in nupkg") }
+        let meta = parse_nuspec_xml(nb)?
+        reg_require(user, .Nuget, "publish", meta.id_lower)?
+
+        let mj = std.bytes.Bytes.with_capacity(256)
+        mj.push_str("{\"id\":")
+        json_push_str(mut mj, meta.id)
+        mj.push_str(",\"version\":")
+        json_push_str(mut mj, meta.version)
+        mj.push_str(",\"authors\":")
+        json_push_str(mut mj, meta.authors)
+        mj.push_str(",\"description\":")
+        json_push_str(mut mj, meta.description)
+        mj.push_byte('}')
+        let mj_str = mj.to_str() catch { std.Malformed { .. } => "{}" }
+
+        let input = PublishInput {
+            name: meta.id_lower.clone(),
+            version: meta.version_lower.clone(),
+            metadata_json: mj_str,
+            files: [
+                PublishFile { name: "${meta.id_lower}.${meta.version_lower}.nupkg", data: move nupkg, content_type: "application/octet-stream" },
+                PublishFile { name: "${meta.id_lower}.nuspec", data: move nb, content_type: "application/xml; charset=utf-8" },
+            ],
+            append: false,
+            retag_existing: false,
+            tags: [],
+        }
+        let _ = reg_publish(mut store, user, .Nuget, move input)?
+        return http.Response.empty(201)
+    }
+
+    // Unlist / Relist: DELETE/POST /api/v2/package/<id>/<ver>
+    if segs.len() == 5 && segs[0] == "api" && segs[1] == "v2" && segs[2] == "package" {
+        let id_low = ascii_lower(url_decode(segs[3])?)
+        let ver_low = ascii_lower(url_decode(segs[4])?)
+        if req.method == .Delete {
+            reg_yank(mut store, user, .Nuget, id_low, ver_low, true)?
+            return http.Response.empty(204)
+        }
+        if req.method == .Post {
+            reg_yank(mut store, user, .Nuget, id_low, ver_low, false)?
+            return http.Response.empty(200)
+        }
+        fail http_err_hdr(405, "Method not allowed", "Allow", "DELETE, POST")
+    }
+
+    // Flat container: /v3-flatcontainer/<id>/index.json or /<id>/<ver>/<file>
+    if segs.len() >= 1 && segs[0] == "v3-flatcontainer" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        if segs.len() == 3 && segs[2] == "index.json" {
+            let id_low = ascii_lower(url_decode(segs[1])?)
+            reg_require(user, .Nuget, "read", id_low)?
+            let ck = "nuget:meta:$id_low"
+            if store.renders.contains(ck) {
+                return respond_cached(mut store, req, ck, "application/json; charset=utf-8", "")
+            }
+            let .Some(pkg) = reg_get(store, user, .Nuget, id_low)? else { fail http_err(404, "Package not found") }
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"versions\":[")
+            for i in 0..pkg.releases.len() {
+                if i > 0 { out.push_byte(',') }
+                json_push_str(mut out, pkg.releases[i].version)
+            }
+            out.push_str("]}")
+            let body = out.to_str() catch { std.Malformed { .. } => "{\"versions\":[]}" }
+            return respond_cached(mut store, req, ck, "application/json; charset=utf-8", body)
+        }
+        if segs.len() == 4 {
+            let id_low = ascii_lower(url_decode(segs[1])?)
+            let ver_low = ascii_lower(url_decode(segs[2])?)
+            let fname = ascii_lower(url_decode(segs[3])?)
+            return reg_download(mut store, user, .Nuget, id_low, ver_low, fname, req.if_none_match, req.range_hdr, req.if_range, req.method == .Head)?
+        }
+    }
+
+    // Registration: /v3/registration/<id>/index.json
+    if segs.len() == 4 && segs[0] == "v3" && segs[1] == "registration" && segs[3] == "index.json" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let id_low = ascii_lower(url_decode(segs[2])?)
+        let .Some(pkg) = reg_get(store, user, .Nuget, id_low)? else { fail http_err(404, "Package not found") }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"@id\":")
+        json_push_str(mut out, "$base/v3/registration/${url_encode_component(id_low)}/index.json")
+        out.push_str(",\"count\":1,\"items\":[{\"count\":")
+        out.push_u64(pkg.releases.len())
+        out.push_str("}]}")
+        let body = out.to_str() catch { std.Malformed { .. } => "{}" }
+        return respond_with_etag(req, body, "application/json; charset=utf-8")
+    }
+
+    fail http_err(404, "Not found")
+}

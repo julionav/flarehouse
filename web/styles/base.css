@@ -200,13 +200,13 @@ kbd,
 .btn-danger:hover:not(:disabled) {
   background: var(--danger);
   border-color: var(--danger);
-  color: #ffffff;
+  color: var(--danger-ink);
 }
 
 .btn-danger-solid {
   background: var(--danger);
   border-color: var(--danger);
-  color: #ffffff;
+  color: var(--danger-ink);
   font-weight: 600;
 }
 

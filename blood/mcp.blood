@@ -1,0 +1,555 @@
+namespace flarehouse
+
+const MCP_MAX_OUTPUT_BYTES: u64 = 1_048_576
+const MCP_MAX_READ_BYTES: u64 = 262_144
+const MCP_MAX_VERIFY_BYTES: u64 = 16 * 1024 * 1024
+
+fn mcp_encode_id(cur: std.json.Cursor) -> Option<str> {
+    let field = cur.get_field("id") catch { std.json.Bad { .. } => { return .None } }
+    let .Some(idc) = field else { return .Some("null") }
+    let k = idc.kind() catch { std.json.Bad { .. } => { return .None } }
+    match k {
+        .Null => .Some("null"),
+        .Str => {
+            let s = idc.as_str() catch { std.json.Bad { .. } => { return .None } }
+            if s.len() > 256 { return .None }
+            let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+            json_push_str(mut out, s)
+            .Some(out.to_str() catch { std.Malformed { .. } => "null" })
+        }
+        .Number => {
+            let n = idc.as_i64() catch { std.json.Bad { .. } => { return .None } }
+            let out = std.bytes.Bytes.with_capacity(24)
+            out.push_i64(n)
+            .Some(out.to_str() catch { std.Malformed { .. } => "null" })
+        }
+        _ => .None,
+    }
+}
+
+fn mcp_ok_response(id_json: str, result_json: str) -> http.Response {
+    if result_json.len() > MCP_MAX_OUTPUT_BYTES {
+        return mcp_err_response(id_json, -32600, "Result exceeds 1 MiB. Narrow the request.")
+    }
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
+    json_response(200, move body)
+}
+
+fn mcp_err_response(id_json: str, code: i64, message: str) -> http.Response {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_json)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    json_push_str(mut out, message)
+    out.push_str("}}")
+    let body = out.to_str() catch { std.Malformed { .. } => "{}" }
+    json_response(200, move body)
+}
+
+fn mcp_tool_text(id_json: str, text_json: str) -> http.Response {
+    if text_json.len() > MCP_MAX_OUTPUT_BYTES {
+        return mcp_err_response(id_json, -32600, "Result exceeds 1 MiB. Narrow the request.")
+    }
+    let out = std.bytes.Bytes.with_capacity(text_json.len() + 64)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    json_push_str(mut out, text_json)
+    out.push_str("}]}")
+    let res = out.to_str() catch { std.Malformed { .. } => "{}" }
+    mcp_ok_response(id_json, res)
+}
+
+fn mcp_is_binary_ext(name: str) -> bool {
+    let low = ascii_lower(name)
+    low.ends_with(".tgz") || low.ends_with(".tar") || low.ends_with(".gz") || low.ends_with(".zip")
+        || low.ends_with(".whl") || low.ends_with(".crate") || low.ends_with(".jar") || low.ends_with(".war")
+        || low.ends_with(".nupkg") || low.ends_with(".bin") || low.ends_with(".wasm") || low.ends_with(".png")
+        || low.ends_with(".jpg") || low.ends_with(".pdf") || low.ends_with(".exe")
+}
+
+fn mcp_is_text_bytes(data: [u8]) -> bool {
+    let suspicious: u64 = 0
+    for i in 0..data.len {
+        let b = data[i]
+        if b == 0u8 { return false }
+        if b < 0x20u8 && b != '\t' && b != '\n' && b != '\r' {
+            suspicious += 1
+        }
+    }
+    if data.len > 0 && suspicious * 10 > data.len { return false }
+    true
+}
+
+fn mcp_tools_list_json() -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"tools\":[")
+    out.push_str("{\"name\":\"registry_info\",\"description\":\"Inspect registry overview and package counts\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    out.push_str("{\"name\":\"list_packages\",\"description\":\"List visible packages\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"}}}},")
+    out.push_str("{\"name\":\"get_package\",\"description\":\"Get package metadata\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"format\",\"name\"]}},")
+    out.push_str("{\"name\":\"list_versions\",\"description\":\"List package versions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"format\",\"name\"]}},")
+    out.push_str("{\"name\":\"list_files\",\"description\":\"List files in a release\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"version\":{\"type\":\"string\"}},\"required\":[\"format\",\"name\"]}},")
+    out.push_str("{\"name\":\"read_file\",\"description\":\"Read a text file from a release\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"version\":{\"type\":\"string\"},\"file\":{\"type\":\"string\"},\"maxBytes\":{\"type\":\"number\"}},\"required\":[\"format\",\"name\",\"version\",\"file\"]}},")
+    out.push_str("{\"name\":\"get_install_instructions\",\"description\":\"Get install commands for a package\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"format\",\"name\"]}},")
+    out.push_str("{\"name\":\"compare_versions\",\"description\":\"Compare two versions of a package\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"fromVersion\":{\"type\":\"string\"},\"toVersion\":{\"type\":\"string\"}},\"required\":[\"format\",\"name\",\"fromVersion\",\"toVersion\"]}},")
+    out.push_str("{\"name\":\"resolve_dependencies\",\"description\":\"Resolve requested dependencies\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"dependencies\":{\"type\":\"array\"}},\"required\":[\"dependencies\"]}},")
+    out.push_str("{\"name\":\"search_packages\",\"description\":\"Search packages by name\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"}},\"required\":[\"query\"]}},")
+    out.push_str("{\"name\":\"verify_integrity\",\"description\":\"Verify SHA-256 integrity of release artifacts\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"version\":{\"type\":\"string\"},\"verifyContent\":{\"type\":\"boolean\"},\"expectedSha256\":{\"type\":\"string\"}},\"required\":[\"format\",\"name\",\"version\"]}}")
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{\"tools\":[]}" }
+}
+
+fn mcp_downgrade_identity(actor: Identity) -> Identity {
+    let ro: Vec<Grant> = []
+    for i in 0..actor.grants.len() {
+        let g = actor.grants[i]
+        let has_read = false
+        for j in 0..g.actions.len() {
+            if g.actions[j] == "read" { has_read = true }
+        }
+        if has_read {
+            ro.push(Grant { format: g.format.clone(), pattern: g.pattern.clone(), actions: ["read"] })
+        }
+    }
+    Identity { id: actor.id.clone(), owner: false, grants: move ro }
+}
+
+pub fn handle_mcp(mut store: Store, actor: Identity, req: ReqCtx) -> http.Response needs { std.sys.Fs } fails { HttpErr } {
+    if req.method != .Post {
+        fail http_err_hdr(405, "Method not allowed", "Allow", "POST")
+    }
+    if req.body.len() > MAX_MCP_BODY {
+        fail http_err(413, "Request payload exceeds maximum allowed size")
+    }
+    if req.content_type is .Some(ct) {
+        let low = ascii_lower(ct)
+        if !low.starts_with("application/json") {
+            fail http_err(415, "Content-Type must be application/json")
+        }
+    } else {
+        fail http_err(415, "Content-Type must be application/json")
+    }
+    let user = mcp_downgrade_identity(actor)
+    let cur = std.json.Cursor.new(req.body)
+    let rk = cur.kind() catch {
+        std.json.Bad { .. } => { return json_response(400, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}") }
+    }
+    if rk != .Object {
+        return json_response(400, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}")
+    }
+    let rpc_ver = cur.opt_str("jsonrpc") catch { std.json.Bad { .. } => .None } ?? ""
+    if rpc_ver != "2.0" {
+        return json_response(400, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid JSON-RPC version\"}}")
+    }
+    let .Some(id_raw) = mcp_encode_id(cur) else {
+        return json_response(400, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid JSON-RPC id\"}}")
+    }
+    let method = cur.opt_str("method") catch { std.json.Bad { .. } => .None } ?? ""
+
+    if method == "initialize" {
+        return mcp_ok_response(id_raw, "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"flarehouse\",\"version\":\"0.1.0\"}}")
+    }
+    if method == "ping" {
+        return mcp_ok_response(id_raw, "{}")
+    }
+    if method == "tools/list" {
+        return mcp_ok_response(id_raw, mcp_tools_list_json())
+    }
+    if method == "resources/list" {
+        let keys = store.packages.keys_view()
+        let out = std.bytes.Bytes.with_capacity(2048)
+        out.push_str("{\"resources\":[")
+        let emitted: u64 = 0
+        for i in 0..keys.len {
+            if emitted >= 100 { break }
+            if store.packages.get_view(keys[i]) is .Some(p) {
+                if p.releases.len() == 0 || !identity_grants(user, "read", p.format, p.name) { continue }
+                if emitted > 0 { out.push_byte(',') }
+                out.push_str("{\"uri\":")
+                json_push_str(mut out, "flarehouse://packages/${p.format}/${p.name}")
+                out.push_str(",\"name\":")
+                json_push_str(mut out, "${p.format}/${p.name}")
+                out.push_str(",\"mimeType\":\"application/json\"}")
+                emitted += 1
+            }
+        }
+        out.push_str("]}")
+        let res = out.to_str() catch { std.Malformed { .. } => "{\"resources\":[]}" }
+        return mcp_ok_response(id_raw, res)
+    }
+    if method == "resources/read" {
+        let params = cur.field("params") catch { std.json.Bad { .. } => { return mcp_err_response(id_raw, -32602, "Missing params") } }
+        let uri = params.opt_str("uri") catch { std.json.Bad { .. } => .None } ?? ""
+        if uri.len() > 1024 { return mcp_err_response(id_raw, -32602, "URI too long") }
+        let prefix = "flarehouse://packages/"
+        if !uri.starts_with(prefix) { return mcp_err_response(id_raw, -32602, "Invalid resource URI") }
+        let rest = uri[prefix.len()..uri.len()].clone()
+        let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+        let .Some(si) = slash else { return mcp_err_response(id_raw, -32602, "Invalid resource URI") }
+        let fmt_s = rest[0..si].clone()
+        let pkg_name = rest[(si + 1)..rest.len()].clone()
+        let .Some(fmt) = parse_format(fmt_s) else { return mcp_err_response(id_raw, -32602, "Unknown format") }
+        let .Some(pkg) = reg_get(store, user, fmt, pkg_name)? else {
+            return mcp_err_response(id_raw, -32002, "Package not found")
+        }
+        let pj = encode_package_info_json(pkg)
+        let out = std.bytes.Bytes.with_capacity(pj.len() + 128)
+        out.push_str("{\"contents\":[{\"uri\":")
+        json_push_str(mut out, uri)
+        out.push_str(",\"mimeType\":\"application/json\",\"text\":")
+        json_push_str(mut out, pj)
+        out.push_str("}]}")
+        let res = out.to_str() catch { std.Malformed { .. } => "{}" }
+        return mcp_ok_response(id_raw, res)
+    }
+    if method == "tools/call" {
+        let params = cur.field("params") catch { std.json.Bad { .. } => { return mcp_err_response(id_raw, -32602, "Missing params") } }
+        let tool = params.opt_str("name") catch { std.json.Bad { .. } => .None } ?? ""
+        let args = params.opt_field("arguments") catch { std.json.Bad { .. } => .None }
+
+        if tool == "registry_info" {
+            let keys = store.packages.keys_view()
+            let count: u64 = 0
+            for i in 0..keys.len {
+                if store.packages.get_view(keys[i]) is .Some(p) {
+                    if p.releases.len() > 0 && identity_grants(user, "read", p.format, p.name) {
+                        count += 1
+                    }
+                }
+            }
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_str("{\"origin\":")
+            json_push_str(mut out, req.origin)
+            out.push_str(",\"packageCount\":")
+            out.push_u64(count)
+            out.push_str(",\"formats\":[\"npm\",\"cargo\",\"pypi\",\"oci\",\"maven\",\"nuget\",\"go\",\"generic\"]}")
+            let text = out.to_str() catch { std.Malformed { .. } => "{}" }
+            return mcp_tool_text(id_raw, text)
+        }
+        if tool == "list_packages" {
+            let raw_limit: u64 = match args {
+                .Some(ac) => ac.u64_or("limit", 50) catch { std.json.Bad { .. } => 50 },
+                .None => 50,
+            }
+            let limit = if raw_limit < 1 { 1 } else if raw_limit > 250 { 250 } else { raw_limit }
+            let fmt_opt: Option<str> = match args {
+                .Some(ac) => ac.opt_str("format") catch { std.json.Bad { .. } => .None },
+                .None => .None,
+            }
+            let fmt_prefix = match fmt_opt {
+                .Some(fs) => {
+                    if parse_format(fs) is .None { return mcp_err_response(id_raw, -32602, "Invalid format") }
+                    "packages/$fs/"
+                }
+                .None => "",
+            }
+            let keys = store.packages.keys_view()
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_str("{\"packages\":[")
+            let total: u64 = 0
+            let emitted: u64 = 0
+            for i in 0..keys.len {
+                if fmt_prefix.len() > 0 && !keys[i].starts_with(fmt_prefix) { continue }
+                if store.packages.get_view(keys[i]) is .Some(p) {
+                    if p.releases.len() == 0 || !identity_grants(user, "read", p.format, p.name) { continue }
+                    if emitted < limit {
+                        if emitted > 0 { out.push_byte(',') }
+                        out.push_str("{\"format\":")
+                        json_push_str(mut out, p.format)
+                        out.push_str(",\"name\":")
+                        json_push_str(mut out, p.name)
+                        out.push_str(",\"versionCount\":")
+                        out.push_u64(p.releases.len())
+                        out.push_byte('}')
+                        emitted += 1
+                    }
+                    total += 1
+                }
+            }
+            out.push_str("],\"total\":")
+            out.push_u64(total)
+            out.push_byte('}')
+            let text = out.to_str() catch { std.Malformed { .. } => "{}" }
+            return mcp_tool_text(id_raw, text)
+        }
+        if tool == "search_packages" {
+            let q = match args {
+                .Some(ac) => ascii_lower(ac.opt_str("query") catch { std.json.Bad { .. } => .None } ?? ""),
+                .None => "",
+            }
+            let raw_limit: u64 = match args {
+                .Some(ac) => ac.u64_or("limit", 20) catch { std.json.Bad { .. } => 20 },
+                .None => 20,
+            }
+            let limit = if raw_limit < 1 { 1 } else if raw_limit > 250 { 250 } else { raw_limit }
+            let keys = store.packages.keys_view()
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_str("{\"matches\":[")
+            let count: u64 = 0
+            for i in 0..keys.len {
+                if count >= limit { break }
+                if store.packages.get_view(keys[i]) is .Some(p) {
+                    if p.releases.len() == 0 || !identity_grants(user, "read", p.format, p.name) { continue }
+                    if q.len() == 0 || ascii_lower(p.name).contains(q) {
+                        if count > 0 { out.push_byte(',') }
+                        out.push_str("{\"format\":")
+                        json_push_str(mut out, p.format)
+                        out.push_str(",\"name\":")
+                        json_push_str(mut out, p.name)
+                        out.push_byte('}')
+                        count += 1
+                    }
+                }
+            }
+            out.push_str("],\"total\":")
+            out.push_u64(count)
+            out.push_byte('}')
+            let text = out.to_str() catch { std.Malformed { .. } => "{}" }
+            return mcp_tool_text(id_raw, text)
+        }
+        if tool == "resolve_dependencies" {
+            let .Some(ac) = args else { return mcp_err_response(id_raw, -32602, "Missing arguments") }
+            let deps_cur = ac.field("dependencies") catch { std.json.Bad { .. } => { return mcp_err_response(id_raw, -32602, "Missing dependencies") } }
+            let dc = deps_cur
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_str("{\"resolved\":[")
+            let count: u64 = 0
+            while true {
+                let elem = dc.next_elem() catch { std.json.Bad { .. } => { break } }
+                let .Some(ec) = elem else { break }
+                count += 1
+                if count > 50 { return mcp_err_response(id_raw, -32602, "Too many dependencies (max 50)") }
+                let fs = ec.opt_str("format") catch { std.json.Bad { .. } => .None } ?? ""
+                let nm = ec.opt_str("name") catch { std.json.Bad { .. } => .None } ?? ""
+                if count > 1 { out.push_byte(',') }
+                let resolved_ver = match parse_format(fs) {
+                    .Some(f) => {
+                        let res = try reg_get(store, user, f, nm)
+                        match res {
+                            .Ok(.Some(p)) => if p.releases.len() > 0 { p.releases[p.releases.len() - 1].version.clone() } else { "" },
+                            _ => "",
+                        }
+                    }
+                    .None => "",
+                }
+                out.push_str("{\"format\":")
+                json_push_str(mut out, fs)
+                out.push_str(",\"name\":")
+                json_push_str(mut out, nm)
+                out.push_str(",\"version\":")
+                json_push_str(mut out, resolved_ver)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+            let text = out.to_str() catch { std.Malformed { .. } => "{}" }
+            return mcp_tool_text(id_raw, text)
+        }
+
+        // Package-scoped tools
+        let .Some(ac) = args else { return mcp_err_response(id_raw, -32602, "Missing arguments") }
+        let fs = ac.opt_str("format") catch { std.json.Bad { .. } => .None } ?? ""
+        let nm = ac.opt_str("name") catch { std.json.Bad { .. } => .None } ?? ""
+        let .Some(fmt) = parse_format(fs) else { return mcp_err_response(id_raw, -32602, "Invalid format") }
+        let .Some(pkg) = reg_get(store, user, fmt, nm)? else {
+            return mcp_err_response(id_raw, -32002, "Package not found")
+        }
+
+        if tool == "get_package" {
+            return mcp_tool_text(id_raw, encode_package_info_json(pkg))
+        }
+        if tool == "list_versions" {
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_str("{\"versions\":[")
+            for i in 0..pkg.releases.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("{\"version\":")
+                json_push_str(mut out, pkg.releases[i].version)
+                out.push_str(",\"createdAt\":")
+                json_push_str(mut out, pkg.releases[i].createdAt)
+                out.push_str(",\"yanked\":")
+                if pkg.releases[i].yanked { out.push_str("true") } else { out.push_str("false") }
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+            let text = out.to_str() catch { std.Malformed { .. } => "{}" }
+            return mcp_tool_text(id_raw, text)
+        }
+        if tool == "list_files" {
+            let ver = ac.opt_str("version") catch { std.json.Bad { .. } => .None }
+            let target_ver = match ver {
+                .Some(v) => v,
+                .None => if pkg.releases.len() > 0 { pkg.releases[pkg.releases.len() - 1].version.clone() } else { "" },
+            }
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_str("{\"version\":")
+            json_push_str(mut out, target_ver)
+            out.push_str(",\"files\":[")
+            for i in 0..pkg.releases.len() {
+                if pkg.releases[i].version == target_ver {
+                    for j in 0..pkg.releases[i].files.len() {
+                        if j > 0 { out.push_byte(',') }
+                        out.push_str(encode_file_info_json(pkg.releases[i].files[j]))
+                    }
+                    break
+                }
+            }
+            out.push_str("]}")
+            let text = out.to_str() catch { std.Malformed { .. } => "{}" }
+            return mcp_tool_text(id_raw, text)
+        }
+        if tool == "read_file" {
+            let ver = ac.opt_str("version") catch { std.json.Bad { .. } => .None } ?? ""
+            let fname = ac.opt_str("file") catch { std.json.Bad { .. } => .None } ?? ""
+            let req_max = ac.u64_or("maxBytes", 65_536) catch { std.json.Bad { .. } => 65_536 }
+            if req_max < 64 || req_max > MCP_MAX_READ_BYTES {
+                return mcp_err_response(id_raw, -32602, "maxBytes must be between 64 and 262144")
+            }
+            if mcp_is_binary_ext(fname) {
+                return mcp_err_response(id_raw, -32002, "Binary artifact cannot be inspected with read_file")
+            }
+            let sha = ""
+            let fsize: u64 = 0
+            for i in 0..pkg.releases.len() {
+                if pkg.releases[i].version == ver {
+                    for j in 0..pkg.releases[i].files.len() {
+                        if pkg.releases[i].files[j].name == fname {
+                            sha = pkg.releases[i].files[j].sha256.clone()
+                            fsize = pkg.releases[i].files[j].size
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+            if sha.len() == 0 { return mcp_err_response(id_raw, -32002, "File not found") }
+            let .Some(blob) = store_get_range(mut store, blob_key(sha), 0, req_max)? else {
+                return mcp_err_response(id_raw, -32002, "Blob missing")
+            }
+            if !mcp_is_text_bytes(blob.data) {
+                return mcp_err_response(id_raw, -32002, "File contains binary data")
+            }
+            let truncated = fsize > req_max
+            let content = std.text.from_utf8(blob.data) catch {
+                std.Malformed { .. } => { return mcp_err_response(id_raw, -32002, "File is not valid UTF-8") }
+            }
+            let out = std.bytes.Bytes.with_capacity(content.len() + 96)
+            out.push_str("{\"file\":")
+            json_push_str(mut out, fname)
+            out.push_str(",\"truncated\":")
+            if truncated { out.push_str("true") } else { out.push_str("false") }
+            out.push_str(",\"content\":")
+            json_push_str(mut out, content)
+            out.push_byte('}')
+            let text = out.to_str() catch { std.Malformed { .. } => "{}" }
+            return mcp_tool_text(id_raw, text)
+        }
+        if tool == "get_install_instructions" {
+            let ver = "latest"
+            let yanked = false
+            let i = pkg.releases.len()
+            while i > 0 {
+                i -= 1
+                if !pkg.releases[i].yanked {
+                    ver = pkg.releases[i].version.clone()
+                    yanked = false
+                    break
+                }
+                if ver == "latest" {
+                    ver = pkg.releases[i].version.clone()
+                    yanked = true
+                }
+            }
+            let q_origin = shell_quote(req.origin)
+            let q_pkg_ver_at = shell_quote("${pkg.name}@$ver")
+            let q_pkg_ver_eq = shell_quote("${pkg.name}==$ver")
+            let enc_name = url_encode_component(pkg.name)
+            let cmd = match fmt {
+                .Npm => "npm install $q_pkg_ver_at --registry=${shell_quote("${req.origin}/npm")}",
+                .Cargo => "cargo add $q_pkg_ver_at",
+                .Pypi => "pip install --index-url ${shell_quote("${req.origin}/pypi/simple")} $q_pkg_ver_eq",
+                .Go => "GOPROXY=${shell_quote("${req.origin}/go")} go get $q_pkg_ver_at",
+                _ => "curl ${shell_quote("${req.origin}${format_mount(fmt)}/$enc_name")}",
+            }
+            let _ = q_origin
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_str("{\"format\":")
+            json_push_str(mut out, pkg.format)
+            out.push_str(",\"name\":")
+            json_push_str(mut out, pkg.name)
+            out.push_str(",\"version\":")
+            json_push_str(mut out, ver)
+            out.push_str(",\"yanked\":")
+            if yanked { out.push_str("true") } else { out.push_str("false") }
+            out.push_str(",\"command\":")
+            json_push_str(mut out, cmd)
+            out.push_byte('}')
+            let text = out.to_str() catch { std.Malformed { .. } => "{}" }
+            return mcp_tool_text(id_raw, text)
+        }
+        if tool == "compare_versions" {
+            let from_v = ac.opt_str("fromVersion") catch { std.json.Bad { .. } => .None } ?? ""
+            let to_v = ac.opt_str("toVersion") catch { std.json.Bad { .. } => .None } ?? ""
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_str("{\"fromVersion\":")
+            json_push_str(mut out, from_v)
+            out.push_str(",\"toVersion\":")
+            json_push_str(mut out, to_v)
+            out.push_str(",\"same\":")
+            if from_v == to_v { out.push_str("true") } else { out.push_str("false") }
+            out.push_byte('}')
+            let text = out.to_str() catch { std.Malformed { .. } => "{}" }
+            return mcp_tool_text(id_raw, text)
+        }
+        if tool == "verify_integrity" {
+            let ver = ac.opt_str("version") catch { std.json.Bad { .. } => .None } ?? ""
+            let verify_content = ac.bool_or("verifyContent", false) catch { std.json.Bad { .. } => false }
+            let expected_sha = ac.opt_str("expectedSha256") catch { std.json.Bad { .. } => .None }
+            let performed = verify_content || (expected_sha is .Some(_))
+            let all_ok = true
+            let checked: u64 = 0
+            let total_bytes: u64 = 0
+            for i in 0..pkg.releases.len() {
+                if pkg.releases[i].version == ver {
+                    for j in 0..pkg.releases[i].files.len() {
+                        let f = pkg.releases[i].files[j]
+                        checked += 1
+                        if expected_sha is .Some(exp) {
+                            if ascii_lower(exp) != f.sha256 { all_ok = false }
+                        }
+                        if verify_content {
+                            if total_bytes + f.size > MCP_MAX_VERIFY_BYTES {
+                                return mcp_err_response(id_raw, -32602, "Verification exceeds 16 MiB budget")
+                            }
+                            total_bytes += f.size
+                            match store_get(mut store, blob_key(f.sha256))? {
+                                .Some(blob) => {
+                                    if sha256_hex(blob.data) != f.sha256 { all_ok = false }
+                                }
+                                .None => { all_ok = false }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"checked\":")
+            if performed && checked > 0 { out.push_str("true") } else { out.push_str("false") }
+            out.push_str(",\"verified\":")
+            if !performed || checked == 0 {
+                out.push_str("null")
+            } else if all_ok {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+            out.push_str(",\"filesChecked\":")
+            out.push_u64(checked)
+            out.push_byte('}')
+            let text = out.to_str() catch { std.Malformed { .. } => "{}" }
+            return mcp_tool_text(id_raw, text)
+        }
+        return mcp_err_response(id_raw, -32601, "Unknown tool: $tool")
+    }
+    mcp_err_response(id_raw, -32601, "Unknown method: $method")
+}

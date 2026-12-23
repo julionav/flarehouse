@@ -320,6 +320,17 @@
   }
 }
 @media (max-width: 364px) {
+  .header-inner {
+    gap: 8px;
+    padding-inline: 12px;
+  }
+  .header-actions {
+    gap: 6px;
+  }
+  .header-actions .btn {
+    padding-inline: 10px;
+    font-size: 0.78rem;
+  }
   .hero-actions {
     grid-template-columns: 1fr;
   }

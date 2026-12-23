@@ -105,31 +105,77 @@ function parseSafeJson(bytes: Uint8Array): Record<string, unknown> {
   if (!Predicate.isObject(parsed) || Array.isArray(parsed)) {
     throw new OciError(400, 'MANIFEST_INVALID', 'Manifest must be a JSON object')
   }
-  validateJsonTree(parsed, 0, true)
+  validateJsonTree(parsed)
   return parsed as Record<string, unknown>
 }
 
-// Single-pass depth, reserved-key, and external-URL rejection.
-function validateJsonTree(value: unknown, depth: number, inDescriptorContext: boolean): void {
-  if (depth > MAX_JSON_DEPTH) {
-    throw new OciError(400, 'MANIFEST_INVALID', 'Manifest nesting depth exceeded')
-  }
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      validateJsonTree(value[i], depth + 1, inDescriptorContext)
+const IMAGE_MANIFEST_KEYS = new Set([
+  'schemaVersion',
+  'mediaType',
+  'artifactType',
+  'config',
+  'layers',
+  'subject',
+  'annotations',
+])
+const IMAGE_INDEX_KEYS = new Set([
+  'schemaVersion',
+  'mediaType',
+  'artifactType',
+  'manifests',
+  'subject',
+  'annotations',
+])
+const DESCRIPTOR_KEYS = new Set([
+  'mediaType',
+  'digest',
+  'size',
+  'annotations',
+  'artifactType',
+  'data',
+  'platform',
+])
+
+function assertAllowedKeys(obj: unknown, allowed: ReadonlySet<string>, label: string): void {
+  if (!Predicate.isObject(obj) || Array.isArray(obj)) return
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw new OciError(400, 'MANIFEST_INVALID', `Unexpected property in ${label}`)
     }
-    return
   }
-  if (Predicate.isObject(value)) {
-    const record = value as Record<string, unknown>
-    for (const key of Object.keys(record)) {
-      if (isReservedSegment(key)) {
-        throw new OciError(400, 'MANIFEST_INVALID', 'Forbidden property name in manifest')
+}
+
+// Iterative single-pass depth, reserved-key, and case-insensitive external-URL rejection.
+function validateJsonTree(root: unknown): void {
+  const stack: Array<{ value: unknown; depth: number; inDescriptorContext: boolean }> = [
+    { value: root, depth: 0, inDescriptorContext: true },
+  ]
+  while (stack.length > 0) {
+    const { value, depth, inDescriptorContext } = stack.pop()!
+    if (depth > MAX_JSON_DEPTH) {
+      throw new OciError(400, 'MANIFEST_INVALID', 'Manifest nesting depth exceeded')
+    }
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        stack.push({ value: value[i], depth: depth + 1, inDescriptorContext })
       }
-      if (inDescriptorContext && key === 'urls' && record[key] !== undefined) {
-        throw new OciError(400, 'MANIFEST_INVALID', 'External descriptor URLs are not permitted')
+      continue
+    }
+    if (Predicate.isObject(value)) {
+      const record = value as Record<string, unknown>
+      for (const key of Object.keys(record)) {
+        if (isReservedSegment(key)) {
+          throw new OciError(400, 'MANIFEST_INVALID', 'Forbidden property name in manifest')
+        }
+        if (inDescriptorContext && key.toLowerCase() === 'urls' && record[key] !== undefined) {
+          throw new OciError(400, 'MANIFEST_INVALID', 'External descriptor URLs are not permitted')
+        }
+        stack.push({
+          value: record[key],
+          depth: depth + 1,
+          inDescriptorContext: inDescriptorContext && DESCRIPTOR_PARENT_KEYS.has(key),
+        })
       }
-      validateJsonTree(record[key], depth + 1, inDescriptorContext && DESCRIPTOR_PARENT_KEYS.has(key))
     }
   }
 }
@@ -212,6 +258,13 @@ export async function parseAndValidateManifest(
   }
 
   if (IMAGE_MEDIA_TYPES.has(effectiveType)) {
+    assertAllowedKeys(rawRecord, IMAGE_MANIFEST_KEYS, 'image manifest')
+    assertAllowedKeys(rawRecord.config, DESCRIPTOR_KEYS, 'config descriptor')
+    if (Array.isArray(rawRecord.layers)) {
+      for (const layer of rawRecord.layers) assertAllowedKeys(layer, DESCRIPTOR_KEYS, 'layer descriptor')
+    }
+    if (rawRecord.subject !== undefined)
+      assertAllowedKeys(rawRecord.subject, DESCRIPTOR_KEYS, 'subject descriptor')
     const decoded = decodeImageManifest(rawRecord)
     if (Option.isNone(decoded)) {
       throw new OciError(400, 'MANIFEST_INVALID', 'Invalid OCI/Docker image manifest')
@@ -244,6 +297,13 @@ export async function parseAndValidateManifest(
   }
 
   if (INDEX_MEDIA_TYPES.has(effectiveType)) {
+    assertAllowedKeys(rawRecord, IMAGE_INDEX_KEYS, 'image index')
+    if (Array.isArray(rawRecord.manifests)) {
+      for (const child of rawRecord.manifests)
+        assertAllowedKeys(child, DESCRIPTOR_KEYS, 'manifest descriptor')
+    }
+    if (rawRecord.subject !== undefined)
+      assertAllowedKeys(rawRecord.subject, DESCRIPTOR_KEYS, 'subject descriptor')
     const decoded = decodeImageIndex(rawRecord)
     if (Option.isNone(decoded)) {
       throw new OciError(400, 'MANIFEST_INVALID', 'Invalid OCI/Docker image index')

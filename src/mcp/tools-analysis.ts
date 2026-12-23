@@ -210,7 +210,7 @@ export async function runResolveDependencies(
             : null,
         }
       } catch (err) {
-        if (err instanceof HttpError && err.status === 401) {
+        if (err instanceof HttpError && (err.status === 401 || err.status === 413)) {
           throw err
         }
         const message = err instanceof ToolExecutionError ? err.message : 'Unable to resolve dependency.'

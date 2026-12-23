@@ -29,13 +29,13 @@ export class LruCache<V> {
   }
 
   set(key: string, value: V): void {
-    const size = this.sizeOf(value)
-    if (size > this.maxSingleBytes) return
     const existing = this.map.get(key)
     if (existing !== undefined) {
       this.totalBytes -= this.sizeOf(existing)
       this.map.delete(key)
     }
+    const size = this.sizeOf(value)
+    if (size > this.maxSingleBytes) return
     while (
       this.map.size > 0 &&
       (this.map.size >= this.maxEntries || this.totalBytes + size > this.maxBytes)

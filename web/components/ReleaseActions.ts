@@ -127,7 +127,7 @@ export const ReleaseActions = Html.component({
                     h.p.attr('role', 'status').children(explanation(review)),
                     h.button
                       .class('btn btn-sm')
-                      .attr('type', 'button')
+                      .attrs({ type: 'button', autofocus: '' })
                       .disabled(busy)
                       .on('click', messages.Cancel())
                       .children('Cancel'),

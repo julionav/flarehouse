@@ -1,11 +1,15 @@
-import { chmodSync } from 'node:fs'
+import { chmodSync, existsSync } from 'node:fs'
 import { Database } from 'bun:sqlite'
 import type { Store } from './store'
+
+function tightenFile(path: string) {
+  if (existsSync(path)) chmodSync(path, 0o600)
+}
 
 // The local backend deliberately uses the same atomic contract as the R2 binding.
 export function sqliteStore(file: string) {
   const db = new Database(file, { create: true, strict: true })
-  if (file !== ':memory:') chmodSync(file, 0o600)
+  if (file !== ':memory:') tightenFile(file)
   db.exec(`PRAGMA busy_timeout = 5000;
            PRAGMA journal_mode = WAL;
            PRAGMA temp_store = FILE;
@@ -13,6 +17,10 @@ export function sqliteStore(file: string) {
            CREATE TABLE IF NOT EXISTS objects (key TEXT PRIMARY KEY, etag TEXT NOT NULL, data BLOB NOT NULL) WITHOUT ROWID;
            CREATE INDEX IF NOT EXISTS package_revisions ON objects(key,etag)
               WHERE key >= 'packages/' AND key < 'packages0';`)
+  if (file !== ':memory:') {
+    tightenFile(file + '-wal')
+    tightenFile(file + '-shm')
+  }
   // Request-only blocks need no WAL durability. Persistent OCI resume parts
   // remain in the main table and survive restarts.
   const scratch = (key: string) => key.startsWith('uploads/staging/')

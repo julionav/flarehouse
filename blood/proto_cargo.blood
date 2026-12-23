@@ -1,0 +1,264 @@
+namespace flarehouse
+
+fn cargo_canonical(raw: str) -> str {
+    ascii_lower(raw).replace("_", "-")
+}
+
+fn is_valid_crate_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 { return false }
+    let b0 = name.byte(0)
+    let first_ok = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')
+    if !first_ok { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+fn cargo_sparse_match(parts: Vec<str>) -> Option<str> {
+    if parts.len() == 2 {
+        let name = cargo_canonical(parts[1])
+        if !is_valid_crate_name(name) { return .None }
+        if parts[0] == "1" && name.len() == 1 { return .Some(name) }
+        if parts[0] == "2" && name.len() == 2 { return .Some(name) }
+        return .None
+    }
+    if parts.len() == 3 {
+        let name = cargo_canonical(parts[2])
+        if !is_valid_crate_name(name) { return .None }
+        if parts[0] == "3" && name.len() == 3 && parts[1].len() == 1 && name.starts_with(parts[1]) {
+            return .Some(name)
+        }
+        if name.len() >= 4 && parts[0].len() == 2 && parts[1].len() == 2 {
+            let p0 = name[0..2].clone()
+            let p1 = name[2..4].clone()
+            if parts[0] == p0 && parts[1] == p1 {
+                return .Some(name)
+            }
+        }
+    }
+    .None
+}
+
+fn cargo_render_index(pkg: PackageInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    for i in 0..pkg.releases.len() {
+        let r = pkg.releases[i]
+        let cksum = if r.files.len() > 0 { r.files[0].sha256.clone() } else { "" }
+        out.push_str("{\"name\":")
+        json_push_str(mut out, pkg.name)
+        out.push_str(",\"vers\":")
+        json_push_str(mut out, r.version)
+        out.push_str(",\"deps\":[],\"cksum\":")
+        json_push_str(mut out, cksum)
+        out.push_str(",\"features\":{},\"yanked\":")
+        if r.yanked { out.push_str("true") } else { out.push_str("false") }
+        out.push_str("}\n")
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+fn read_u32_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+}
+
+fn cargo_validate_crate(crate_bytes: [u8], name: str, version: str) fails { HttpErr } {
+    let raw = std.compress.gzip.decompress(crate_bytes, 64 * 1024 * 1024) catch {
+        _ => { fail http_err(400, "Invalid crate gzip") }
+    }
+    let expected_top = "$name-$version"
+    let r = tar.Reader.new()
+    r.push(raw)
+    r.finish()
+    let has_toml = false
+    let capture_toml = false
+    let toml_buf = std.bytes.Bytes.new()
+    let entries: u64 = 0
+    let symlinks: Set<str> = Set.new()
+    while true {
+        let step = r.next() catch { _ => { fail http_err(400, "Invalid crate tar") } }
+        match step {
+            .Entry { header } => {
+                entries += 1
+                if entries > 10_000 { fail http_err(400, "Too many entries in crate archive") }
+                capture_toml = false
+                let clean = validate_archive_entry_path(header.path)?
+                let parts = clean.split("/")
+                if ascii_lower(parts[0]) != ascii_lower(expected_top) {
+                    fail http_err(400, "Invalid crate archive path")
+                }
+                if parts.len() > 1 {
+                    let acc = ascii_lower(parts[0])
+                    for pi in 1..(parts.len() - 1) {
+                        if symlinks.contains(acc) { fail http_err(400, "Crate archive traverses symlink") }
+                        acc = "$acc/${ascii_lower(parts[pi])}"
+                    }
+                    if symlinks.contains(acc) { fail http_err(400, "Crate archive traverses symlink") }
+                }
+                if header.kind == .Symlink || header.kind == .Hardlink {
+                    let target = validate_tar_link_target(clean, header.link, expected_top, header.kind == .Hardlink)?
+                    if symlinks.contains(ascii_lower(target)) { fail http_err(400, "Crate archive contains chained symlink") }
+                    if header.kind == .Symlink { let _ = symlinks.insert(ascii_lower(clean)) }
+                }
+                if header.kind == .Regular && parts.len() == 2 && ascii_lower(parts[1]) == "cargo.toml" {
+                    if has_toml { fail http_err(400, "Duplicate Cargo.toml in crate archive") }
+                    if header.size == 0 || header.size > 1024 * 1024 { fail http_err(400, "Invalid Cargo.toml size") }
+                    has_toml = true
+                    capture_toml = true
+                    toml_buf.clear()
+                } else {
+                    let _ = r.skip_data()
+                }
+            }
+            .Data { at, len } => {
+                if capture_toml {
+                    if toml_buf.len() + len > 1024 * 1024 { fail http_err(400, "Cargo.toml too large") }
+                    toml_buf.push_bytes(r.buffer()[at..(at + len)])
+                }
+            }
+            .EntryEnd => {
+                if capture_toml {
+                    capture_toml = false
+                    let toml_text = toml_buf.to_str() catch { std.Malformed { .. } => { fail http_err(400, "Cargo.toml must be valid UTF-8") } }
+                    if !toml_text.contains("[package]") {
+                        fail http_err(400, "Cargo.toml missing [package] section")
+                    }
+                }
+            }
+            .End => { break }
+            .NeedMore => { fail http_err(400, "Truncated crate archive") }
+        }
+    }
+    if !has_toml { fail http_err(400, "Crate missing Cargo.toml") }
+}
+
+pub fn handle_cargo(mut store: Store, user: Identity, req: ReqCtx, base: str, sub_path: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    let is_read = req.method == .Get || req.method == .Head
+    let trimmed = if sub_path.starts_with("/") { sub_path[1..sub_path.len()].clone() } else { sub_path.clone() }
+    let segs: Vec<str> = if trimmed.len() == 0 { [] } else { trimmed.split("/") }
+
+    if segs.len() >= 1 && segs[0] == "api" {
+        if segs.len() == 3 && segs[1] == "v1" && segs[2] == "crates" {
+            if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+            let q = ascii_lower(parse_query_param(req.query, "q") ?? "")
+            let pkgs = reg_list(store, user, .Cargo)
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_str("{\"crates\":[")
+            let count: u64 = 0
+            for i in 0..pkgs.len() {
+                let p = pkgs[i]
+                if q.len() > 0 && !ascii_lower(p.name).contains(q) { continue }
+                if count > 0 { out.push_byte(',') }
+                let max_v = if p.releases.len() > 0 { p.releases[p.releases.len() - 1].version.clone() } else { "" }
+                out.push_str("{\"name\":")
+                json_push_str(mut out, p.name)
+                out.push_str(",\"max_version\":")
+                json_push_str(mut out, max_v)
+                out.push_str(",\"description\":null}")
+                count += 1
+            }
+            out.push_str("],\"meta\":{\"total\":")
+            out.push_u64(count)
+            out.push_str("}}")
+            let body = out.to_str() catch { std.Malformed { .. } => "{\"crates\":[],\"meta\":{\"total\":0}}" }
+            return json_response(200, move body)
+        }
+        if segs.len() == 4 && segs[1] == "v1" && segs[2] == "crates" && segs[3] == "new" {
+            if req.method != .Put { fail http_err_hdr(405, "Method not allowed", "Allow", "PUT") }
+            if req.body.len() < 8 { fail http_err(400, "Truncated crate envelope") }
+            let json_len = read_u32_le(req.body, 0)
+            if json_len == 0 || json_len > 1024 * 1024 || 8 + json_len > req.body.len() {
+                fail http_err(400, "Invalid publish metadata length")
+            }
+            let meta_bytes = req.body.slice(4, 4 + json_len)
+            let cur = std.json.Cursor.new(meta_bytes)
+            let raw_name = cur.opt_str("name") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid crate metadata") } }
+            let raw_vers = cur.opt_str("vers") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid crate metadata") } }
+            let .Some(rn) = raw_name else { fail http_err(400, "Missing crate name") }
+            let .Some(vers) = raw_vers else { fail http_err(400, "Missing crate version") }
+            let canonical = cargo_canonical(rn)
+            reg_require(user, .Cargo, "publish", canonical)?
+
+            let crate_len = read_u32_le(req.body, 4 + json_len)
+            if crate_len == 0 || 8 + json_len + crate_len != req.body.len() {
+                fail http_err(400, "Invalid crate payload length")
+            }
+            let crate_bytes = req.body.slice(8 + json_len, req.body.len())
+            cargo_validate_crate(crate_bytes, canonical, vers)?
+
+            let fname = "$canonical-$vers.crate"
+            let meta_str = std.text.from_utf8(meta_bytes) catch { std.Malformed { .. } => "{}" }
+            let input = PublishInput {
+                name: canonical,
+                version: vers,
+                metadata_json: meta_str,
+                files: [PublishFile { name: fname, data: move crate_bytes, content_type: "application/gzip" }],
+                append: false,
+                retag_existing: false,
+                tags: [],
+            }
+            let _ = reg_publish(mut store, user, .Cargo, move input)?
+            return json_response(200, "{\"warnings\":{\"invalid_categories\":[],\"invalid_badges\":[],\"other\":[]}}")
+        }
+        if segs.len() == 6 && segs[1] == "v1" && segs[2] == "crates" {
+            let canonical = cargo_canonical(url_decode(segs[3])?)
+            let ver = url_decode(segs[4])?
+            let act = segs[5]
+            if act == "download" {
+                if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+                return reg_download(mut store, user, .Cargo, canonical, ver, "$canonical-$ver.crate", req.if_none_match, req.range_hdr, req.if_range, req.method == .Head)?
+            }
+            if act == "yank" {
+                if req.method != .Delete { fail http_err_hdr(405, "Method not allowed", "Allow", "DELETE") }
+                reg_yank(mut store, user, .Cargo, canonical, ver, true)?
+                return json_response(200, "{\"ok\":true}")
+            }
+            if act == "unyank" {
+                if req.method != .Put { fail http_err_hdr(405, "Method not allowed", "Allow", "PUT") }
+                reg_yank(mut store, user, .Cargo, canonical, ver, false)?
+                return json_response(200, "{\"ok\":true}")
+            }
+        }
+        fail http_err(404, "Not found")
+    }
+
+    let idx_segs: Vec<str> = if segs.len() >= 1 && segs[0] == "index" {
+        let rest: Vec<str> = []
+        for i in 1..segs.len() { rest.push(segs[i].clone()) }
+        rest
+    } else {
+        segs.clone()
+    }
+    if idx_segs.len() == 1 && idx_segs[0] == "config.json" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"dl\":")
+        json_push_str(mut out, "$base/api/v1/crates/{crate}/{version}/download")
+        out.push_str(",\"api\":")
+        json_push_str(mut out, base)
+        out.push_str(",\"auth-required\":true}")
+        let body = out.to_str() catch { std.Malformed { .. } => "{}" }
+        return respond_with_etag(req, body, "application/json; charset=utf-8")
+    }
+    if idx_segs.len() >= 2 && idx_segs.len() <= 3 {
+        let decoded: Vec<str> = []
+        for i in 0..idx_segs.len() { decoded.push(url_decode(idx_segs[i])?) }
+        if cargo_sparse_match(decoded) is .Some(crate_name) {
+            if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+            reg_require(user, .Cargo, "read", crate_name)?
+            let ck = "cargo:meta:$crate_name"
+            if store.renders.contains(ck) {
+                return respond_cached(mut store, req, ck, "text/plain; charset=utf-8", "")
+            }
+            let .Some(pkg) = reg_get(store, user, .Cargo, crate_name)? else { fail http_err(404, "Crate not found") }
+            let body = cargo_render_index(pkg)
+            return respond_cached(mut store, req, ck, "text/plain; charset=utf-8", body)
+        }
+    }
+    fail http_err(404, "Not found")
+}

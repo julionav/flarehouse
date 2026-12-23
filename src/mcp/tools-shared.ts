@@ -25,7 +25,7 @@ export function formatToolError(message: string): McpToolResult {
 
 export function handleRegistryHttpError(err: unknown, context: string): never {
   if (err instanceof HttpError) {
-    if (err.status === 401) {
+    if (err.status === 401 || err.status === 413) {
       throw err
     }
     if (err.status === 403) {

@@ -81,7 +81,19 @@ export const TokensView = Html.component({
   }),
   head: ({ props }) => [Head.title(props.session.owner ? 'Access tokens' : 'Session permissions')],
   update: {
-    ClickedOpenCreate: ($) => $.evolve({ createOpen: true }),
+    ClickedOpenCreate: ($) =>
+      $.model.revealed !== null
+        ? $.send(ToastProvider, {
+            _tag: 'RequestedAdd',
+            toast: {
+              id: 'save-current-token-first',
+              title: 'Save or dismiss the current secret first',
+              description: 'Creating another token would replace the one-time secret shown above.',
+              type: 'warning',
+              priority: 'high',
+            },
+          })
+        : $.evolve({ createOpen: true }),
     ClosedCreate: ($) => $.evolve({ createOpen: false }),
     CreatedToken: ($, { created }) =>
       $.evolve({
@@ -126,7 +138,10 @@ export const TokensView = Html.component({
         RevokeToken.make({ id: target.id }).pipe(
           Command.match({
             onSuccess: () => TokensMessage.SucceededRevoke({ name: target.name }),
-            onFailure: (err) => TokensMessage.FailedRevoke({ reason: err.message }),
+            onFailure: (err) =>
+              err._tag === 'UnauthorizedError'
+                ? TokensMessage.SessionExpired()
+                : TokensMessage.FailedRevoke({ reason: err.message }),
           }),
         ),
       )
@@ -415,6 +430,7 @@ export const TokensView = Html.component({
         onEmit: {
           Closed: () => TokensMessage.ClosedCreate(),
           Created: ({ created }) => TokensMessage.CreatedToken({ created }),
+          SessionExpired: () => TokensMessage.SessionExpired(),
         },
       }),
       AlertDialog(h, {

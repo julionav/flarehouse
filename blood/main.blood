@@ -1,0 +1,122 @@
+namespace flarehouse
+
+fn run_server(db_path: str, listener: std.os.Fd, origin: str, expected_host: str, owner_key: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { bsqlite.Error, std.sys.IoError } {
+    let cfg = http.Config {
+        max_body: MAX_UPLOAD_BODY,
+        max_chunked_wire: 0,
+        idle_ms: 60000,
+        read_progress_ms: 0,
+        write_ms: 30000,
+        linger_ms: 2000,
+        linger_max_bytes: 0,
+        max_requests: 0,
+        queue_at_cap: false,
+    }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let fd_raw = listener.borrow().raw_fd()
+    let reactor = http.Reactor.open(cfg, fd_raw, 256)?
+    let transport = http.SocketTransport { listener: fd_raw }
+    defer reactor.close_sockets(transport)
+    let dates = http.DateCache.new()
+    provide { FlarehouseConnHandler(db_path, origin, expected_host, owner_key) } {
+        while true {
+            let now = dates.now()
+            reactor.wait(now.ms)?
+            let now2 = dates.now()
+            reactor.dispatch_handler_service_sockets(transport, now2)?
+        }
+    }
+}
+
+fn load_or_create_owner_token(dir: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { HttpErr } {
+    let tok_path = std.path.join(dir, "owner-token")
+    let existing = try std.sys.Fs.read_regular_bounded_nofollow(tok_path, 1024)
+    if existing is .Ok(buf) {
+        let s = buf.to_str() catch { std.Malformed { .. } => { fail http_err(500, "Invalid owner-token file") } }
+        return s.trim()
+    }
+    let secret = random_secret()?
+    let token = "owner_$secret"
+    let payload = std.bytes.of_str("$token\n")
+    let wrote = try std.sys.Fs.write_atomic(tok_path, payload)
+    if wrote is .Err(_) {
+        fail http_err(500, "Failed to persist owner-token")
+    }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Owner token saved at $tok_path (keep private)\n"))
+    token
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("FLAREHOUSE_DATA_DIR") ?? ".flarehouse"
+        let port_str = std.sys.Env.var("PORT") ?? "8787"
+        let port_opt: Option<u64> = try { .Some(std.num.parse_u64(port_str)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        let .Some(port_u64) = port_opt else {
+            std.sys.Stdio.eprintln("Invalid PORT: $port_str (must be 1..65535)")
+            return 1u8
+        }
+        if port_u64 < 1 || port_u64 > 65535 {
+            std.sys.Stdio.eprintln("Invalid PORT: $port_str (must be 1..65535)")
+            return 1u8
+        }
+        let port = port_u64.to_u16()
+
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Failed to create data directory: $dir")
+                return 1u8
+            }
+        }
+
+        let owner_key = match std.sys.Env.var("FLAREHOUSE_OWNER_TOKEN") {
+            .Some(k) => k,
+            .None => {
+                let res = try load_or_create_owner_token(dir)
+                match res {
+                    .Ok(k) => k,
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("Failed to initialize owner token: ${e.message}")
+                        return 1u8
+                    }
+                }
+            }
+        }
+        if !is_valid_owner_key(owner_key) {
+            std.sys.Stdio.eprintln("Configure a strong FLAREHOUSE_OWNER_TOKEN (32..512 printable ASCII chars)")
+            return 1u8
+        }
+
+        let db_path = std.path.join(dir, "registry.sqlite")
+
+        let addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr.LOCALHOST,
+            port,
+        }
+        let listener_res = try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 256 })
+        let listener = match listener_res {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("Failed to bind 127.0.0.1:$port")
+                return 1u8
+            }
+        }
+
+        let expected_host = "127.0.0.1:$port"
+        let origin = "http://$expected_host"
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Flarehouse (Blood) is listening at $origin\n"))
+
+        let exit_code: u8 = 0u8
+        let _ = run_server(db_path, listener, origin, expected_host, owner_key) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("run_server error: IoError")
+                exit_code = 1u8
+            }
+            e => {
+                std.sys.Stdio.eprintln("run_server error: $e")
+                exit_code = 1u8
+            }
+        }
+        std.sys.Net.close_quiet(move listener)
+        exit_code
+    }
+}

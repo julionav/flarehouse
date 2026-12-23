@@ -147,6 +147,6 @@ export async function download(
   }
   const response = new Response(data.body, { headers })
   // Cloning an arbitrarily large stream can buffer the full file on a slow branch.
-  if (!hit && cache && !cacheBlocks) cache.put(key, response.clone())
+  if (!hit && cache && !cacheBlocks && file && file.size <= 16 * 1024 * 1024) cache.put(key, response.clone())
   return response
 }

@@ -14,6 +14,19 @@ window.addEventListener('vite:preloadError', () => {
   window.location.reload()
 })
 
+document.addEventListener('click', (event) => {
+  const target = event.target
+  if (!(target instanceof Element)) return
+  const link = target.closest('a.skip-link[href="#main-content"]')
+  if (!link) return
+  event.preventDefault()
+  const main = document.getElementById('main-content')
+  if (main instanceof HTMLElement) {
+    main.focus()
+    main.scrollIntoView()
+  }
+})
+
 const container = document.getElementById('app')
 if (container !== null) {
   const initialProps = Effect.map(Router.props(AppRoute), ({ route }) => ({

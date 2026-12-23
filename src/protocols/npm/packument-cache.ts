@@ -184,17 +184,14 @@ export function writeReleaseHash(release: Release, out: Uint32Array, index: numb
   let h2 = 0x9e3779b9
   ;[h1, h2] = hashStringPair(release.version, h1, h2)
   h1 = Math.imul(h1 ^ (release.yanked ? 0x21 : 0x3a), 0x01000193)
+  ;[h1, h2] = hashStringPair(release.publisher, h1, h2)
   const f0 = release.files[0]
   if (f0) {
     ;[h1, h2] = hashStringPair(f0.sha256, h1, h2)
     ;[h1, h2] = hashStringPair(f0.name, h1, h2)
   }
   ;[h1, h2] = hashStringPair(release.createdAt, h1, h2)
-  const dep = explicitDeprecated(release)
-  if (dep !== undefined) {
-    h1 = Math.imul(h1 ^ 0x7c, 0x01000193)
-    ;[h1, h2] = hashStringPair(dep, h1, h2)
-  }
+  ;[h1, h2] = hashStringPair(JSON.stringify(release.metadata), h1, h2)
   out[index * 2] = h1 >>> 0
   out[index * 2 + 1] = h2 >>> 0
 }
@@ -229,6 +226,8 @@ function tagsMatchSnapshot(
   return true
 }
 
+const TEMP_HASH = new Uint32Array(2)
+
 export function releaseMatchesSlot(entry: PackumentCacheEntry, i: number, r: Release): boolean {
   if (entry.releaseVersions[i] !== r.version || entry.releaseYanked[i] !== (r.yanked ? 1 : 0)) return false
   if (entry.releaseCreatedAts[i] !== r.createdAt) return false
@@ -237,7 +236,11 @@ export function releaseMatchesSlot(entry: PackumentCacheEntry, i: number, r: Rel
     return false
   }
   const rawDep = r.metadata.deprecated
-  return rawDep === entry.releaseDeprecateds[i] || explicitDeprecated(r) === entry.releaseDeprecateds[i]
+  if (rawDep !== entry.releaseDeprecateds[i] && explicitDeprecated(r) !== entry.releaseDeprecateds[i]) {
+    return false
+  }
+  writeReleaseHash(r, TEMP_HASH, 0)
+  return entry.releaseHashes[i * 2] === TEMP_HASH[0] && entry.releaseHashes[i * 2 + 1] === TEMP_HASH[1]
 }
 
 export function matchesPackumentState(entry: PackumentCacheEntry, pkg: PackageInfo, base: string): boolean {

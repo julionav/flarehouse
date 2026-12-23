@@ -28,6 +28,24 @@ const hostFromOrigin = (origin: string): string => {
 
 const isPlainHttp = (origin: string): boolean => origin.startsWith('http://')
 
+const SAFE_SHELL_RE = /^[A-Za-z0-9@._/:=+-]+$/
+
+const shArg = (value: string): string =>
+  SAFE_SHELL_RE.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`
+
+const xmlEsc = (value: string): string =>
+  value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
+
+const tomlStr = (value: string): string =>
+  `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n').replaceAll('\r', '\\r')}"`
+
+const tomlKey = (value: string): string => (/^[A-Za-z0-9_-]+$/.test(value) ? value : tomlStr(value))
+
 // Go module proxy escapes uppercase ASCII letters as !<lowercase> (see scripts/smoke/go.ts).
 export const escapeGoModulePath = (modulePath: string): string =>
   modulePath.replace(/[A-Z]/g, (ch) => `!${ch.toLowerCase()}`)
@@ -79,7 +97,7 @@ export const buildInstallSnippets = (
           id: 'npm-install',
           title: 'Install with Bun or npm',
           language: 'sh',
-          code: `bun add ${pkg.name}@${version}`,
+          code: `bun add ${shArg(`${pkg.name}@${version}`)}`,
           note: 'Configure your registry and token in .npmrc or bunfig.toml first.',
         },
         {
@@ -87,6 +105,11 @@ export const buildInstallSnippets = (
           title: '.npmrc configuration',
           language: 'ini',
           code: npmrc,
+          ...(scope
+            ? {}
+            : {
+                note: 'Unscoped registry= routes all unscoped package installs in this project through Flarehouse.',
+              }),
         },
         {
           id: 'npm-bun-frozen',
@@ -101,7 +124,7 @@ export const buildInstallSnippets = (
           id: 'npm-publish',
           title: 'Publish release',
           language: 'sh',
-          code: `npm publish --registry=${mountUrl}/`,
+          code: `npm publish --registry=${shArg(`${mountUrl}/`)}`,
         })
       }
       return snippets
@@ -113,13 +136,13 @@ export const buildInstallSnippets = (
           id: 'cargo-toml',
           title: 'Cargo.toml dependency',
           language: 'toml',
-          code: `[dependencies]\n${pkg.name} = { version = "${version}", registry = "flarehouse" }`,
+          code: `[dependencies]\n${tomlKey(pkg.name)} = { version = ${tomlStr(version)}, registry = "flarehouse" }`,
         },
         {
           id: 'cargo-config',
           title: '.cargo/config.toml (sparse index)',
           language: 'toml',
-          code: `[registries.flarehouse]\nindex = "sparse+${mountUrl}/"\n\n[registry]\nglobal-credential-providers = ["cargo:token"]`,
+          code: `[registries.flarehouse]\nindex = ${tomlStr(`sparse+${mountUrl}/`)}\n\n[registry]\nglobal-credential-providers = ["cargo:token"]`,
           note: 'Export CARGO_REGISTRIES_FLAREHOUSE_TOKEN with your scoped Flarehouse token.',
         },
       ]
@@ -140,7 +163,7 @@ export const buildInstallSnippets = (
           id: 'pypi-install',
           title: 'Install with uv or pip',
           language: 'sh',
-          code: `uv pip install --index-url ${mountUrl}/simple/ ${pkg.name}==${version}`,
+          code: `uv pip install --index-url ${shArg(`${mountUrl}/simple/`)} ${shArg(`${pkg.name}==${version}`)}`,
           note: 'Authenticate via Basic auth (username __token__, password $FLAREHOUSE_TOKEN) or ~/.netrc.',
         },
       ]
@@ -149,8 +172,8 @@ export const buildInstallSnippets = (
           id: 'pypi-publish',
           title: 'Publish with uv or twine',
           language: 'sh',
-          code: `UV_PUBLISH_TOKEN="$FLAREHOUSE_TOKEN" uv publish --publish-url ${mountUrl}/legacy/ dist/*`,
-          note: `For Twine use TWINE_USERNAME=__token__ TWINE_PASSWORD="$FLAREHOUSE_TOKEN" twine upload --repository-url ${mountUrl}/legacy/ dist/*`,
+          code: `UV_PUBLISH_TOKEN="$FLAREHOUSE_TOKEN" uv publish --publish-url ${shArg(`${mountUrl}/legacy/`)} dist/*`,
+          note: `For Twine use TWINE_USERNAME=__token__ TWINE_PASSWORD="$FLAREHOUSE_TOKEN" twine upload --repository-url ${shArg(`${mountUrl}/legacy/`)} dist/*`,
         })
       }
       return snippets
@@ -166,7 +189,7 @@ export const buildInstallSnippets = (
           id: 'oci-login',
           title: 'Authenticate with ORAS or Docker',
           language: 'sh',
-          code: `printf '%s' "$FLAREHOUSE_TOKEN" | oras login${plainFlag} ${host} -u flarehouse --password-stdin`,
+          code: `printf '%s' "$FLAREHOUSE_TOKEN" | oras login${plainFlag} ${shArg(host)} -u flarehouse --password-stdin`,
           note: 'Docker login uses the same host and credentials over HTTPS.',
         },
         {
@@ -174,11 +197,11 @@ export const buildInstallSnippets = (
           title: blob ? 'Fetch OCI blob' : 'Pull artifact or image',
           language: 'sh',
           code: blob
-            ? `oras blob fetch${plainFlag} --output blob.bin ${ref}`
-            : `oras pull${plainFlag} ${ref}`,
+            ? `oras blob fetch${plainFlag} --output blob.bin ${shArg(ref)}`
+            : `oras pull${plainFlag} ${shArg(ref)}`,
           note: blob
             ? 'Run in a clean directory. A blob is one layer or configuration file.'
-            : `For container runtimes use docker pull ${ref}`,
+            : `For container runtimes use docker pull ${shArg(ref)}`,
         },
       ]
       if (canPublish) {
@@ -186,7 +209,7 @@ export const buildInstallSnippets = (
           id: 'oci-push',
           title: 'Push artifact or image',
           language: 'sh',
-          code: `oras push${plainFlag} ${host}/${pkg.name}:${tag ?? 'latest'} ./artifact.bin:application/octet-stream`,
+          code: `oras push${plainFlag} ${shArg(`${host}/${pkg.name}:${tag ?? 'latest'}`)} ./artifact.bin:application/octet-stream`,
         })
       }
       return snippets
@@ -203,13 +226,13 @@ export const buildInstallSnippets = (
           id: 'maven-dep',
           title: 'pom.xml dependency',
           language: 'xml',
-          code: `<dependency>\n  <groupId>${groupId}</groupId>\n  <artifactId>${artifactId}</artifactId>\n  <version>${version}</version>\n</dependency>`,
+          code: `<dependency>\n  <groupId>${xmlEsc(groupId)}</groupId>\n  <artifactId>${xmlEsc(artifactId)}</artifactId>\n  <version>${xmlEsc(version)}</version>\n</dependency>`,
         },
         {
           id: 'maven-repo',
           title: 'Repository configuration',
           language: 'xml',
-          code: `<repository>\n  <id>flarehouse</id>\n  <url>${mountUrl}</url>\n  <releases><enabled>true</enabled><checksumPolicy>fail</checksumPolicy></releases>\n  <snapshots><enabled>false</enabled></snapshots>\n</repository>`,
+          code: `<repository>\n  <id>flarehouse</id>\n  <url>${xmlEsc(mountUrl)}</url>\n  <releases><enabled>true</enabled><checksumPolicy>fail</checksumPolicy></releases>\n  <snapshots><enabled>false</enabled></snapshots>\n</repository>`,
           note: 'Configure server id "flarehouse" with username "flarehouse" and your token as password in ~/.m2/settings.xml.',
         },
       ]
@@ -219,7 +242,7 @@ export const buildInstallSnippets = (
           title: 'Deploy with Maven',
           language: 'sh',
           code: `mvn -B deploy`,
-          note: `Point <distributionManagement><repository><id>flarehouse</id><url>${mountUrl}</url></repository></distributionManagement> in pom.xml.`,
+          note: `Point <distributionManagement><repository><id>flarehouse</id><url>${xmlEsc(mountUrl)}</url></repository></distributionManagement> in pom.xml.`,
         })
       }
       return snippets
@@ -239,7 +262,7 @@ export const buildInstallSnippets = (
           id: 'nuget-install',
           title: 'Add package',
           language: 'sh',
-          code: `dotnet add package ${pkg.name} --version ${version}`,
+          code: `dotnet add package ${shArg(pkg.name)} --version ${shArg(version)}`,
         },
       ]
       if (canPublish) {

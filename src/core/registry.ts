@@ -23,7 +23,7 @@ export const mount = (format: Format) => (format === 'oci' ? '/v2' : '/' + forma
 
 interface Options {
   store: Store
-  budget?: { metadata: (size: number) => void; download: (size: number) => void }
+  budget?: { check?: () => void; metadata: (size: number) => void; download: (size: number) => void }
   cache?: BlobCache
   request: Request
   identity: Identity
@@ -111,6 +111,7 @@ function insert(
   files: FileInfo[],
   publisher: string,
   mayRetag: boolean,
+  mayManage: boolean,
 ) {
   const version = input.version
   const existing = doc.releases.find((r) => r.version === version)
@@ -126,6 +127,9 @@ function insert(
     if (!added.length) {
       const changed = input.retagExisting && assignTags(doc, input, mayRetag)
       return { result: existing, unchanged: !changed }
+    }
+    if (existing.yanked && !mayManage) {
+      throw new HttpError(403, 'Appending to a yanked release requires manage permission')
     }
     // A POM can arrive after its JAR. Additional files may add, but never replace, metadata.
     if (input.metadata) existing.metadata = { ...input.metadata, ...existing.metadata }
@@ -170,12 +174,14 @@ export function registry({
   const reads = new Map<string, Promise<PackageInfo | null>>()
   const get: Registry['get'] = async (name) => {
     require('read', name)
+    budget?.check?.()
     const previous = reads.get(name)
     if (previous) return previous
     const key = packageKey(format, name)
     const pending = (format === 'npm' ? npmSnapshot(store, key) : readDocument<PackageInfo>(store, key)).then(
       (row) => {
         if (row && budget) budget.metadata(documentSize(row.value))
+        else budget?.check?.()
         return visiblePackage(row?.value ?? null)
       },
     )
@@ -229,7 +235,8 @@ export function registry({
       return uploads(store, { format, actor: identity.id, require, uploadLimit })
     },
     async list() {
-      const docs = await indexPackages(store, identity, format, budget?.metadata)
+      budget?.check?.()
+      const docs = await indexPackages(store, identity, format, budget?.metadata, budget?.check)
       for (const doc of docs) if (!reads.has(doc.name)) reads.set(doc.name, Promise.resolve(doc))
       return docs
     },
@@ -239,12 +246,13 @@ export function registry({
       if (input.append && !['pypi', 'maven', 'go', 'generic'].includes(format))
         throw new HttpError(400, 'Cannot extend releases')
       const files = await prepare(input, scope())
-      const mayRetag = !!input.retagExisting && can('manage', input.name)
+      const mayManage = can('manage', input.name)
+      const mayRetag = !!input.retagExisting && mayManage
       const saved = await mutate(
         store,
         format,
         input.name,
-        (doc) => insert(doc, input, files, identity.id, mayRetag),
+        (doc) => insert(doc, input, files, identity.id, mayRetag, mayManage),
         async () => {
           const blobs = new Map(files.map((f, index) => [f.sha256, input.files[index].data]))
           await mapBounded(
@@ -275,6 +283,7 @@ export function registry({
     },
     async download(name, version, filename) {
       require('read', name)
+      budget?.check?.()
       const resolve = async () => {
         const doc = await get(name)
         return doc?.releases.find((r) => r.version === version)?.files.find((f) => f.name === filename)

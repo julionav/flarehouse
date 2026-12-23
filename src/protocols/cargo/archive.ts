@@ -7,6 +7,7 @@ const MAX_CARGO_TOML_BYTES = 1024 * 1024
 const BLOCK_SIZE = 512
 
 const utf8 = new TextDecoder('utf-8', { fatal: false })
+const utf8Fatal = new TextDecoder('utf-8', { fatal: true })
 
 function readAscii(buf: Uint8Array, start: number, len: number): string {
   let end = start
@@ -55,28 +56,57 @@ function isZeroBlock(block: Uint8Array): boolean {
 
 function parsePaxRecords(data: Uint8Array): Map<string, string> {
   const records = new Map<string, string>()
-  const text = utf8.decode(data)
   let offset = 0
-  while (offset < text.length) {
-    const sp = text.indexOf(' ', offset)
-    if (sp < 0) break
-    const len = Number.parseInt(text.slice(offset, sp), 10)
-    if (!Number.isFinite(len) || len <= 0) break
-    const end = offset + len
-    if (end > text.length) break
-    const record = text.slice(sp + 1, end).replace(/\n$/, '')
-    const eq = record.indexOf('=')
-    if (eq > 0) {
-      records.set(record.slice(0, eq), record.slice(eq + 1))
+  while (offset < data.byteLength) {
+    let sp = offset
+    while (sp < data.byteLength && data[sp] !== 0x20) sp++
+    if (sp >= data.byteLength || sp === offset) {
+      throw new HttpError(400, 'Malformed PAX header in crate archive')
     }
+    const lenStr = utf8.decode(data.subarray(offset, sp))
+    if (!/^[0-9]+$/.test(lenStr)) {
+      throw new HttpError(400, 'Invalid PAX record length in crate archive')
+    }
+    const len = Number.parseInt(lenStr, 10)
+    if (!Number.isSafeInteger(len) || len <= sp - offset + 1 || offset + len > data.byteLength) {
+      throw new HttpError(400, 'Invalid PAX record bounds in crate archive')
+    }
+    const end = offset + len
+    if (data[end - 1] !== 0x0a) {
+      throw new HttpError(400, 'PAX record missing trailing newline in crate archive')
+    }
+    let record: string
+    try {
+      record = utf8Fatal.decode(data.subarray(sp + 1, end - 1))
+    } catch {
+      throw new HttpError(400, 'Invalid UTF-8 in crate PAX header')
+    }
+    const eq = record.indexOf('=')
+    if (eq <= 0) {
+      throw new HttpError(400, 'Malformed PAX key-value record in crate archive')
+    }
+    const key = record.slice(0, eq)
+    if ((key === 'path' || key === 'linkpath' || key === 'size') && records.has(key)) {
+      throw new HttpError(400, 'Duplicate PAX header attribute in crate archive')
+    }
+    records.set(key, record.slice(eq + 1))
     offset = end
   }
   return records
 }
 
 function validateTarPath(rawPath: string, expectedPrefix: string): string {
-  const cleaned = rawPath.startsWith('./') ? rawPath.slice(2) : rawPath
-  if (cleaned.length === 0 || cleaned.startsWith('/') || cleaned.includes('\\') || cleaned.includes('\0')) {
+  if (/\p{Cc}/u.test(rawPath)) {
+    throw new HttpError(400, 'Invalid path in crate archive')
+  }
+  let cleaned = rawPath
+  while (cleaned.startsWith('./')) cleaned = cleaned.slice(2)
+  if (
+    cleaned.length === 0 ||
+    cleaned.startsWith('/') ||
+    cleaned.includes('\\') ||
+    /^[A-Za-z]:/.test(cleaned)
+  ) {
     throw new HttpError(400, 'Invalid path in crate archive')
   }
   const parts = cleaned.replace(/\/+$/, '').split('/')
@@ -91,13 +121,30 @@ function validateTarPath(rawPath: string, expectedPrefix: string): string {
   return parts.join('/')
 }
 
+function checkNoParentSymlink(path: string, symlinks: ReadonlySet<string>): void {
+  if (symlinks.size === 0) return
+  let idx = path.indexOf('/')
+  while (idx !== -1) {
+    if (symlinks.has(path.slice(0, idx).toLowerCase())) {
+      throw new HttpError(400, 'Crate archive entry traverses through a symlink')
+    }
+    idx = path.indexOf('/', idx + 1)
+  }
+}
+
 function validateLinkTarget(
   entryPath: string,
   target: string,
   expectedPrefix: string,
   isHardlink: boolean,
-): void {
-  if (target.length === 0 || target.startsWith('/') || target.includes('\\') || target.includes('\0')) {
+): string {
+  if (
+    target.length === 0 ||
+    /\p{Cc}/u.test(target) ||
+    target.startsWith('/') ||
+    target.includes('\\') ||
+    /^[A-Za-z]:/.test(target)
+  ) {
     throw new HttpError(400, 'Unsafe link target in crate archive')
   }
   const baseParts = isHardlink ? [] : entryPath.split('/').slice(0, -1)
@@ -113,6 +160,46 @@ function validateLinkTarget(
   }
   if (resolved.length === 0 || resolved[0].toLowerCase() !== expectedPrefix.toLowerCase()) {
     throw new HttpError(400, 'Link escapes crate archive root')
+  }
+  return resolved.join('/')
+}
+
+function validateCargoTomlContent(bytes: Uint8Array, canonicalName: string, version: string): void {
+  if (bytes.byteLength === 0) {
+    throw new HttpError(400, 'Empty Cargo.toml in crate archive')
+  }
+  let text: string
+  try {
+    text = utf8Fatal.decode(bytes)
+  } catch {
+    throw new HttpError(400, 'Cargo.toml must be valid UTF-8')
+  }
+  let inPackage = false
+  let foundPackageSection = false
+  let foundName: string | null = null
+  let foundVersion: string | null = null
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim()
+    if (line.length === 0) continue
+    if (line.startsWith('[')) {
+      inPackage = line === '[package]'
+      if (inPackage) foundPackageSection = true
+      continue
+    }
+    if (!inPackage) continue
+    const m = /^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"/.exec(line)
+    if (!m) continue
+    if (m[1] === 'name' && foundName === null) foundName = m[2]
+    if (m[1] === 'version' && foundVersion === null) foundVersion = m[2]
+  }
+  if (!foundPackageSection) {
+    throw new HttpError(400, 'Cargo.toml missing [package] section')
+  }
+  if (foundName !== null && foundName.toLowerCase().replaceAll('_', '-') !== canonicalName) {
+    throw new HttpError(400, 'Cargo.toml package name does not match publish metadata')
+  }
+  if (foundVersion !== null && foundVersion !== version) {
+    throw new HttpError(400, 'Cargo.toml package version does not match publish metadata')
   }
 }
 
@@ -143,6 +230,7 @@ export async function validateCrateArchive(
   let gnuLongName: string | null = null
   let gnuLongLink: string | null = null
   let zeroBlocks = 0
+  const symlinks = new Set<string>()
   let fatal: HttpError | null = null
 
   function finishCapture(): void {
@@ -160,9 +248,10 @@ export async function validateCrateArchive(
     } else if (captureKind === 'gnu-link') {
       gnuLongLink = readAscii(merged, 0, merged.byteLength)
     } else if (captureKind === 'cargo-toml') {
-      if (merged.byteLength === 0) {
-        throw new HttpError(400, 'Empty Cargo.toml in crate archive')
+      if (foundCargoToml) {
+        throw new HttpError(400, 'Duplicate Cargo.toml in crate archive')
       }
+      validateCargoTomlContent(merged, canonicalName, version)
       foundCargoToml = true
     }
     captureKind = 'none'
@@ -239,10 +328,13 @@ export async function validateCrateArchive(
       const prefixField = readAscii(header, 345, 155)
       const linkField = readAscii(header, 157, 100)
 
-      if (typeflag === 'x' || typeflag === 'g') {
+      if (typeflag === 'g') {
+        throw new HttpError(400, 'Global PAX headers are not supported in crate archive')
+      }
+      if (typeflag === 'x') {
         remainingFileBytes = size
         paddingBytes = (BLOCK_SIZE - (size % BLOCK_SIZE)) % BLOCK_SIZE
-        captureKind = typeflag === 'x' ? 'pax' : 'none'
+        captureKind = 'pax'
         continue
       }
       if (typeflag === 'L' || typeflag === 'K') {
@@ -250,6 +342,9 @@ export async function validateCrateArchive(
         paddingBytes = (BLOCK_SIZE - (size % BLOCK_SIZE)) % BLOCK_SIZE
         captureKind = typeflag === 'L' ? 'gnu-name' : 'gnu-link'
         continue
+      }
+      if (typeflag !== '0' && typeflag !== '7' && typeflag !== '5' && typeflag !== '1' && typeflag !== '2') {
+        throw new HttpError(400, 'Disallowed special file in crate archive')
       }
 
       entryCount++
@@ -271,9 +366,15 @@ export async function validateCrateArchive(
         const pPath = paxNext.get('path')
         const pLink = paxNext.get('linkpath')
         const pSize = paxNext.get('size')
-        if (pPath) rawPath = pPath
-        if (pLink) rawLink = pLink
-        if (pSize && /^\d+$/.test(pSize)) size = Number(pSize)
+        if (pPath !== undefined) rawPath = pPath
+        if (pLink !== undefined) rawLink = pLink
+        if (pSize !== undefined) {
+          if (!/^\d+$/.test(pSize)) throw new HttpError(400, 'Invalid PAX size in crate archive')
+          const parsedSize = Number(pSize)
+          if (!Number.isSafeInteger(parsedSize))
+            throw new HttpError(400, 'PAX size overflow in crate archive')
+          size = parsedSize
+        }
         paxNext = null
       }
 
@@ -281,20 +382,21 @@ export async function validateCrateArchive(
         throw new HttpError(413, 'Crate archive entry exceeds size limit')
       }
 
-      // Reject device nodes, FIFOs, and unknown special types
-      if (typeflag === '3' || typeflag === '4' || typeflag === '6') {
-        throw new HttpError(400, 'Disallowed special file in crate archive')
-      }
-
       const normalizedPath = validateTarPath(rawPath, expectedPrefix)
+      checkNoParentSymlink(normalizedPath, symlinks)
       if (typeflag === '1' || typeflag === '2') {
-        validateLinkTarget(normalizedPath, rawLink, expectedPrefix, typeflag === '1')
+        const resolved = validateLinkTarget(normalizedPath, rawLink, expectedPrefix, typeflag === '1')
+        checkNoParentSymlink(resolved, symlinks)
+        if (symlinks.has(resolved.toLowerCase())) {
+          throw new HttpError(400, 'Crate archive contains chained symlink target')
+        }
+        if (typeflag === '2') symlinks.add(normalizedPath.toLowerCase())
       }
 
       remainingFileBytes = size
       paddingBytes = (BLOCK_SIZE - (size % BLOCK_SIZE)) % BLOCK_SIZE
 
-      if ((typeflag === '0' || typeflag === '\0') && normalizedPath.toLowerCase() === expectedCargoToml) {
+      if ((typeflag === '0' || typeflag === '7') && normalizedPath.toLowerCase() === expectedCargoToml) {
         if (size > MAX_CARGO_TOML_BYTES) {
           throw new HttpError(400, 'Cargo.toml too large')
         }
@@ -333,10 +435,8 @@ export async function validateCrateArchive(
   }
 
   if (fatal) throw fatal
-  if (remainingFileBytes > 0 || pending.byteLength > 0 || entryCount === 0 || zeroBlocks === 0) {
-    if (!foundCargoToml || remainingFileBytes > 0 || entryCount === 0) {
-      throw new HttpError(400, 'Truncated or invalid tar archive')
-    }
+  if (remainingFileBytes > 0 || paddingBytes > 0 || pending.byteLength > 0 || entryCount === 0) {
+    throw new HttpError(400, 'Truncated or invalid tar archive')
   }
   if (!foundCargoToml) {
     throw new HttpError(400, 'Crate archive missing <name>-<version>/Cargo.toml')

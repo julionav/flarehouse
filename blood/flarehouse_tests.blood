@@ -1,0 +1,281 @@
+namespace flarehouse
+
+fn mk_req(method: http.Method, path: str, query: str, owner_key: str, auth: Option<str>, move body: Vec<u8>) -> ReqCtx {
+    ReqCtx {
+        method,
+        path: path.clone(),
+        query: query.clone(),
+        origin: "http://127.0.0.1:8787",
+        owner_key: owner_key.clone(),
+        body: move body,
+        auth_hdr: auth.clone(),
+        nuget_key: .None,
+        origin_hdr: .None,
+        client_hdr: .None,
+        cookie_hdr: .None,
+        content_type: .Some("application/json"),
+        accept_hdr: .None,
+        if_none_match: .None,
+        range_hdr: .None,
+        if_range: .None,
+        content_range: .None,
+    }
+}
+
+test "permission pattern matching" {
+    assert pattern_matches("*", "@acme/pkg")
+    assert pattern_matches("@acme/*", "@acme/pkg")
+    assert !pattern_matches("@acme/*", "@acme/")
+    assert !pattern_matches("@acme/*", "@other/pkg")
+    assert pattern_matches("exact", "exact")
+    assert !pattern_matches("exact", "exact2")
+}
+
+test "grant matching enforces format, pattern, and action" {
+    let g = Grant { format: "npm", pattern: "@acme/*", actions: ["read", "publish"] }
+    assert grant_matches(g, "npm", "@acme/ui", "read")
+    assert grant_matches(g, "npm", "@acme/ui", "publish")
+    assert !grant_matches(g, "npm", "@acme/ui", "manage")
+    assert !grant_matches(g, "cargo", "@acme/ui", "read")
+    assert !grant_matches(g, "npm", "@other/ui", "read")
+}
+
+test "md5 matches RFC 1321 test vectors" {
+    assert md5_hex(std.bytes.of_str("")) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert md5_hex(std.bytes.of_str("abc")) == "900150983cd24fb0d6963f7d28e17f72"
+    assert md5_hex(std.bytes.of_str("message digest")) == "f96b697d7cb7938d525a2f31aaf161d0"
+}
+
+test "segment and package name validation" {
+    assert (try validate_segment("valid-1.0.0", "version")) is .Ok(_)
+    assert (try validate_segment("..", "version")) is .Err(_)
+    assert (try validate_segment("a/b", "version")) is .Err(_)
+    assert (try validate_package_name("@acme/core")) is .Ok(_)
+    assert (try validate_package_name("../escape")) is .Err(_)
+}
+
+test "store CAS put, get, range, keys, delete" {
+    provide { std.sys.Host } {
+        let store = store_open_memory()?
+        defer store_close(move store)
+
+        let ok1 = store_put_str(mut store, "k/1", "hello world", .None)?
+        assert ok1
+        let dup = store_put_str(mut store, "k/1", "overwrite", .None)?
+        assert !dup
+
+        let .Some(obj) = store_get(mut store, "k/1")? else { assert false; return }
+        assert std.text.from_utf8(obj.data)? == "hello world"
+
+        let .Some(rng) = store_get_range(mut store, "k/1", 6, 5)? else { assert false; return }
+        assert std.text.from_utf8(rng.data)? == "world"
+
+        let bad_cas = store_put_str(mut store, "k/1", "v2", .Some("wrong-etag"))?
+        assert !bad_cas
+        let good_cas = store_put_str(mut store, "k/1", "v2", .Some(obj.etag))?
+        assert good_cas
+
+        let ks = store_keys(store, "k/")
+        assert ks.len() == 1
+        assert ks[0] == "k/1"
+
+        store_delete(mut store, "k/1")?
+        assert (store_get(mut store, "k/1")?) is .None
+    }
+}
+
+test "token lifecycle, scoped grants, and revocation" {
+    provide { std.sys.Host } {
+        let store = store_open_memory()?
+        defer store_close(move store)
+        let owner_key = "0123456789abcdef0123456789abcdef0123456789"
+
+        let body = std.bytes.of_str("{\"name\":\"ci\",\"grants\":[{\"format\":\"generic\",\"pattern\":\"demo\",\"actions\":[\"read\",\"publish\"]}],\"expiresAt\":null}")
+        let created = access_create_token(mut store, body)?
+        assert created.token.starts_with("flr_")
+
+        let ident = access_identify(store, owner_key, created.token, true)?
+        assert !ident.owner
+        assert identity_grants(ident, "read", "generic", "demo")
+        assert identity_grants(ident, "publish", "generic", "demo")
+        assert !identity_grants(ident, "manage", "generic", "demo")
+        assert !identity_grants(ident, "read", "generic", "other")
+
+        let list = access_list_tokens(store)
+        assert list.len() == 1
+
+        access_revoke_token(mut store, created.info.id)?
+        assert (try access_identify(store, owner_key, created.token, true)) is .Err(_)
+    }
+}
+
+test "end-to-end HTTP dispatch: healthz, generic publish/download/HEAD/304/range, yank, auth, MCP" {
+    provide { std.sys.Host } {
+        let store = store_open_memory()?
+        defer store_close(move store)
+        let owner_key = "0123456789abcdef0123456789abcdef0123456789"
+        let owner_auth: Option<str> = .Some("Bearer $owner_key")
+
+        // 1. Healthz
+        let r_health = dispatch_http(mut store, mk_req(.Get, "/healthz", "", owner_key, .None, []))
+        assert r_health.status == 200
+
+        // 2. Create full-access token
+        let tok_body = std.bytes.of_str("{\"name\":\"bench\",\"grants\":[{\"format\":\"*\",\"pattern\":\"*\",\"actions\":[\"read\",\"publish\",\"manage\"]}],\"expiresAt\":null}")
+        let r_tok = dispatch_http(mut store, mk_req(.Post, "/api/tokens", "", owner_key, owner_auth, move tok_body))
+        assert r_tok.status == 201
+        let tc = std.json.Cursor.new(r_tok.body.as_bytes())
+        let .Some(tok) = tc.opt_str("token")? else { assert false; return }
+        let tok_auth: Option<str> = .Some("Bearer $tok")
+
+        // 3. Denied without auth
+        let r_401 = dispatch_http(mut store, mk_req(.Get, "/generic/app", "", owner_key, .Some("Bearer invalid"), []))
+        assert r_401.status == 401
+
+        // 4. Generic PUT
+        let payload = std.bytes.of_str("0123456789abcdefghijklmnopqrstuvwxyz")
+        let r_put = dispatch_http(mut store, mk_req(.Put, "/generic/app/1.0.0/data.bin", "", owner_key, tok_auth, move payload))
+        assert r_put.status == 201
+
+        // 5. Generic GET metadata & download
+        let r_meta = dispatch_http(mut store, mk_req(.Get, "/generic/app", "", owner_key, tok_auth, []))
+        assert r_meta.status == 200
+        let r_dl = dispatch_http(mut store, mk_req(.Get, "/generic/app/1.0.0/data.bin", "", owner_key, tok_auth, []))
+        assert r_dl.status == 200
+        let .Some(etag) = r_dl.header("ETag") else { assert false; return }
+
+        // 6. Conditional 304
+        let req_304 = ReqCtx {
+            method: .Get,
+            path: "/generic/app/1.0.0/data.bin",
+            query: "",
+            origin: "http://127.0.0.1:8787",
+            owner_key: owner_key.clone(),
+            body: [],
+            auth_hdr: tok_auth.clone(),
+            nuget_key: .None,
+            origin_hdr: .None,
+            client_hdr: .None,
+            cookie_hdr: .None,
+            content_type: .None,
+            accept_hdr: .None,
+            if_none_match: .Some(etag),
+            range_hdr: .None,
+            if_range: .None,
+            content_range: .None,
+        }
+        let r_304 = dispatch_http(mut store, req_304)
+        assert r_304.status == 304
+
+        // 7. Byte range 206
+        let req_rng = ReqCtx {
+            method: .Get,
+            path: "/generic/app/1.0.0/data.bin",
+            query: "",
+            origin: "http://127.0.0.1:8787",
+            owner_key: owner_key.clone(),
+            body: [],
+            auth_hdr: tok_auth.clone(),
+            nuget_key: .None,
+            origin_hdr: .None,
+            client_hdr: .None,
+            cookie_hdr: .None,
+            content_type: .None,
+            accept_hdr: .None,
+            if_none_match: .None,
+            range_hdr: .Some("bytes=0-9"),
+            if_range: .None,
+            content_range: .None,
+        }
+        let r_206 = dispatch_http(mut store, req_rng)
+        assert r_206.status == 206
+        assert std.text.from_utf8_slice(r_206.body.as_bytes())? == "0123456789"
+
+        // 8. Yank & restore via /api/release
+        let yank_body = std.bytes.of_str("{\"format\":\"generic\",\"name\":\"app\",\"version\":\"1.0.0\",\"action\":\"yank\"}")
+        let r_yank = dispatch_http(mut store, mk_req(.Put, "/api/release", "", owner_key, tok_auth, move yank_body))
+        assert r_yank.status == 200
+
+        // 9. MCP tools/list & verify_integrity
+        let mcp_list = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}")
+        let r_mcp1 = dispatch_http(mut store, mk_req(.Post, "/mcp", "", owner_key, tok_auth, move mcp_list))
+        assert r_mcp1.status == 200
+        let mcp_int = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"verify_integrity\",\"arguments\":{\"format\":\"generic\",\"name\":\"app\",\"version\":\"1.0.0\",\"verifyContent\":true}}}")
+        let r_mcp2 = dispatch_http(mut store, mk_req(.Post, "/mcp", "", owner_key, tok_auth, move mcp_int))
+        assert r_mcp2.status == 200
+        assert std.text.from_utf8_slice(r_mcp2.body.as_bytes())?.contains("verified")
+    }
+}
+
+test "security: UTF-8 auth and cargo paths never trap, rollback leaves no ghosts, OCI & console parity" {
+    provide { std.sys.Host } {
+        let store = store_open_memory()?
+        defer store_close(move store)
+        let owner_key = "0123456789abcdef0123456789abcdef0123456789"
+        let owner_auth: Option<str> = .Some("Bearer $owner_key")
+
+        // 1. Multibyte UTF-8 Authorization header at index 6..7 must return 401 cleanly (no utf8_boundary trap)
+        let bad_utf8_auth: Option<str> = .Some("xxxxxééé")
+        let r_utf8 = dispatch_http(mut store, mk_req(.Get, "/generic/app", "", owner_key, bad_utf8_auth, []))
+        assert r_utf8.status == 401
+
+        // 2. Multibyte UTF-8 Cargo sparse index path must return 404 cleanly
+        let r_cargo_utf8 = dispatch_http(mut store, mk_req(.Get, "/cargo/ab/cd/éééé", "", owner_key, owner_auth, []))
+        assert r_cargo_utf8.status == 404
+
+        // 3. Token creation rejects excess properties ("owner": true)
+        let evil_tok = std.bytes.of_str("{\"name\":\"evil\",\"owner\":true,\"grants\":[{\"format\":\"*\",\"pattern\":\"*\",\"actions\":[\"read\"]}],\"expiresAt\":null}")
+        let r_evil = dispatch_http(mut store, mk_req(.Post, "/api/tokens", "", owner_key, owner_auth, move evil_tok))
+        assert r_evil.status == 400
+
+        // 4. Failed publish rolls back staged blobs cleanly (no ghost blobs in store)
+        let pub1 = dispatch_http(mut store, mk_req(.Put, "/generic/txdemo/1.0.0/f.bin", "", owner_key, owner_auth, std.bytes.of_str("original-bytes")))
+        assert pub1.status == 201
+        let ghost_sha = sha256_hex(std.bytes.of_str("conflicting-ghost-bytes"))
+        let pub_conflict = dispatch_http(mut store, mk_req(.Put, "/generic/txdemo/1.0.0/f.bin", "", owner_key, owner_auth, std.bytes.of_str("conflicting-ghost-bytes")))
+        assert pub_conflict.status == 409
+        assert !store_has_key(store, blob_key(ghost_sha))
+
+        // 5. Console /api/packages returns releases[] + cursor and rejects limit=0 / limit=251
+        let pub2 = dispatch_http(mut store, mk_req(.Put, "/generic/txdemo2/1.0.0/f.bin", "", owner_key, owner_auth, std.bytes.of_str("second")))
+        assert pub2.status == 201
+        let r_lim0 = dispatch_http(mut store, mk_req(.Get, "/api/packages", "limit=0", owner_key, owner_auth, []))
+        assert r_lim0.status == 400
+        let r_page1 = dispatch_http(mut store, mk_req(.Get, "/api/packages", "limit=1", owner_key, owner_auth, []))
+        assert r_page1.status == 200
+        let page1_str = std.text.from_utf8_slice(r_page1.body.as_bytes())?
+        assert page1_str.contains("\"releases\":[")
+        assert page1_str.contains("\"cursor\":\"generic/txdemo\"")
+
+        // 6. OCI chunked upload session isolation & manifest external URL rejection
+        let start_up = dispatch_http(mut store, mk_req(.Post, "/v2/repo/a/blobs/uploads/", "", owner_key, owner_auth, []))
+        assert start_up.status == 202
+        let .Some(loc) = start_up.header("Location") else { assert false; return }
+        let wrong_repo = loc.replace("/repo/a/", "/repo/b/")
+        let hijack = dispatch_http(mut store, mk_req(.Patch, wrong_repo, "", owner_key, owner_auth, std.bytes.of_str("evil")))
+        assert hijack.status == 404
+
+        let cfg_bytes = std.bytes.of_str("{}")
+        let cfg_dig = "sha256:${sha256_hex(cfg_bytes)}"
+        let up_cfg = dispatch_http(mut store, mk_req(.Post, "/v2/repo/a/blobs/uploads/", "digest=$cfg_dig", owner_key, owner_auth, move cfg_bytes))
+        assert up_cfg.status == 201
+        let evil_man = std.bytes.of_str("{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"$cfg_dig\",\"size\":2},\"layers\":[{\"mediaType\":\"application/octet-stream\",\"digest\":\"$cfg_dig\",\"size\":2,\"urls\":[\"https://evil.example/x\"]}]}")
+        let r_man = dispatch_http(mut store, mk_req(.Put, "/v2/repo/a/manifests/v1", "", owner_key, owner_auth, move evil_man))
+        assert r_man.status == 400
+
+        // 7. MCP rejects object JSON-RPC id and returns verified:null when unchecked
+        let tok_body = std.bytes.of_str("{\"name\":\"ro\",\"grants\":[{\"format\":\"*\",\"pattern\":\"*\",\"actions\":[\"read\"]}],\"expiresAt\":null}")
+        let r_tok = dispatch_http(mut store, mk_req(.Post, "/api/tokens", "", owner_key, owner_auth, move tok_body))
+        assert r_tok.status == 201
+        let tc = std.json.Cursor.new(r_tok.body.as_bytes())
+        let .Some(ro_tok) = tc.opt_str("token")? else { assert false; return }
+        let ro_auth: Option<str> = .Some("Bearer $ro_tok")
+        let bad_id = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":{\"bad\":1},\"method\":\"ping\"}")
+        let r_bad_id = dispatch_http(mut store, mk_req(.Post, "/mcp", "", owner_key, ro_auth, move bad_id))
+        assert r_bad_id.status == 400
+        let unchk = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"verify_integrity\",\"arguments\":{\"format\":\"generic\",\"name\":\"txdemo\",\"version\":\"1.0.0\"}}}")
+        let r_unchk = dispatch_http(mut store, mk_req(.Post, "/mcp", "", owner_key, ro_auth, move unchk))
+        assert r_unchk.status == 200
+        assert std.text.from_utf8_slice(r_unchk.body.as_bytes())?.contains("\\\"verified\\\":null")
+    }
+}

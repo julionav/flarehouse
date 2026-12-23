@@ -1,0 +1,137 @@
+namespace flarehouse
+
+fn unescape_go(input: str) -> str fails { HttpErr } {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if b >= 'A' && b <= 'Z' { fail http_err(400, "Use Go path escaping") }
+        if b == '!' {
+            if i + 1 >= input.len() { fail http_err(400, "Use Go path escaping") }
+            let next = input.byte(i + 1)
+            if next < 'a' || next > 'z' { fail http_err(400, "Use Go path escaping") }
+            out.push_byte(next - 32u8)
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => { fail http_err(400, "Invalid Go path") } }
+}
+
+fn go_check_zip(data: [u8], name: str, version: str) -> Option<Vec<u8>> fails { HttpErr } {
+    let zopts = zip.Options {
+        max_entries: 10_000,
+        max_archive_bytes: 64 * 1024 * 1024,
+        max_entry_bytes: 64 * 1024 * 1024,
+        max_inflated_bytes: 256 * 1024 * 1024,
+        max_inflate_bytes: 2 * 1024 * 1024,
+    }
+    let archive = zip.Archive.from_bytes_with(data, zopts) catch {
+        _ => { fail http_err(400, "Invalid Go archive") }
+    }
+    let prefix = "$name@$version/"
+    let entries = archive.entries()
+    validate_zip_archive_entries(entries, 10_000, 256 * 1024 * 1024)?
+    let mod_bytes: Option<Vec<u8>> = .None
+    for i in 0..entries.len {
+        let ep = entries[i].path
+        if !ep.starts_with(prefix) { fail http_err(400, "Invalid Go archive entry") }
+        let rel = ep[prefix.len()..ep.len()].clone()
+        if rel.len() == 0 || rel.contains("//") { fail http_err(400, "Invalid Go archive entry") }
+        if rel == "go.mod" {
+            let bs = archive.bytes_at(i, zopts) catch {
+                _ => { fail http_err(400, "Invalid go.mod in archive") }
+            }
+            mod_bytes = .Some(bs)
+        }
+    }
+    mod_bytes
+}
+
+pub fn handle_go(mut store: Store, user: Identity, req: ReqCtx, sub_path: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    let raw_parts = sub_path.split("/")
+    let decoded_parts: Vec<str> = []
+    for i in 0..raw_parts.len() {
+        let p = url_decode(raw_parts[i])?
+        if p.contains("/") { fail http_err(400, "Encoded separator") }
+        decoded_parts.push(p)
+    }
+    let path = std.text.join(decoded_parts, "/")
+    // Match /<mod>/@v/list | /<mod>/@v/<ver>.(info|mod|zip) | /<mod>/@latest
+    let is_latest = path.ends_with("/@latest")
+    let mod_raw: str = ""
+    let raw_ver = ""
+    let kind = ""
+    if is_latest {
+        if path.len() <= 9 { fail http_err(404, "Unknown module route") }
+        mod_raw = path[1..(path.len() - 8)].clone()
+    } else {
+        let at_v: Option<u64> = try { .Some(path.find("/@v/")?) } catch { NotFound { .. } => .None }
+        let .Some(idx) = at_v else { fail http_err(404, "Unknown module route") }
+        if idx <= 1 { fail http_err(404, "Unknown module route") }
+        mod_raw = path[1..idx].clone()
+        let tail = path[(idx + 4)..path.len()].clone()
+        if tail == "list" {
+            raw_ver = ""
+        } else if tail.ends_with(".info") {
+            raw_ver = tail[0..(tail.len() - 5)].clone()
+            kind = "info"
+        } else if tail.ends_with(".mod") {
+            raw_ver = tail[0..(tail.len() - 4)].clone()
+            kind = "mod"
+        } else if tail.ends_with(".zip") {
+            raw_ver = tail[0..(tail.len() - 4)].clone()
+            kind = "zip"
+        } else {
+            fail http_err(404, "Unknown module route")
+        }
+    }
+
+    let name = validate_package_name(unescape_go(mod_raw)?)?
+    if req.method == .Put && raw_ver.len() > 0 {
+        reg_require(user, .Go, "publish", name)?
+        let version = unescape_go(raw_ver)?
+        let ct = if kind == "zip" { "application/zip" } else if kind == "info" { "application/json" } else { "text/plain; charset=utf-8" }
+        let files: Vec<PublishFile> = [PublishFile { name: "$version.$kind", data: req.body.clone(), content_type: ct }]
+        if kind == "zip" {
+            let embedded = go_check_zip(req.body, name, version)?
+            if embedded is .Some(mod_data) {
+                files.push(PublishFile { name: "$version.mod", data: mod_data, content_type: "text/plain; charset=utf-8" })
+            }
+        }
+        let input = PublishInput {
+            name,
+            version,
+            metadata_json: "{}",
+            files: move files,
+            append: true,
+            retag_existing: false,
+            tags: [],
+        }
+        let _ = reg_publish(mut store, user, .Go, move input)?
+        return json_response(201, "{\"ok\":true}")
+    }
+    if req.method != .Get && req.method != .Head {
+        fail http_err(405, "Unsupported method")
+    }
+    let .Some(doc) = reg_get(store, user, .Go, name)? else { fail http_err(404, "Module not found") }
+    if raw_ver.len() > 0 {
+        let version = unescape_go(raw_ver)?
+        return reg_download(mut store, user, .Go, name, version, "$version.$kind", req.if_none_match, req.range_hdr, req.if_range, req.method == .Head)?
+    }
+    let versions: Vec<str> = []
+    for i in 0..doc.releases.len() {
+        if !doc.releases[i].yanked {
+            versions.push(doc.releases[i].version.clone())
+        }
+    }
+    if is_latest {
+        if versions.len() == 0 { fail http_err(404, "No available release") }
+        let v = versions[versions.len() - 1].clone()
+        return reg_download(mut store, user, .Go, name, v, "$v.info", req.if_none_match, req.range_hdr, req.if_range, req.method == .Head)?
+    }
+    let body = if versions.len() > 0 { "${std.text.join(versions, "\n")}\n" } else { "" }
+    http.Response.text(200, move body).with_content_type("text/plain; charset=utf-8")
+}

@@ -1,0 +1,554 @@
+namespace flarehouse
+
+pub struct StoredObj {
+    pub etag: str,
+    pub data: Vec<u8>,
+}
+
+pub struct CachedToken {
+    pub verifier: str,
+    pub info: TokenInfo,
+    pub expires_ms: Option<i64>,
+    pub expires_invalid: bool,
+}
+
+pub struct RenderedEntry {
+    pub body: Vec<u8>,
+    pub etag: str,
+}
+
+pub struct StagedObj {
+    pub key: str,
+    pub etag: str,
+    pub data: Vec<u8>,
+}
+
+pub struct StagedPkg {
+    pub key: str,
+    pub doc: PackageInfo,
+}
+
+pub linear struct Store {
+    pub db: bsqlite.Database,
+    pub etags: Map<str, str>,
+    pub blob_cache: Map<str, StoredObj>,
+    pub blob_cache_bytes: u64,
+    pub packages: Map<str, PackageInfo>,
+    pub tokens: Map<str, CachedToken>,
+    pub renders: Map<str, RenderedEntry>,
+    pub renders_bytes: u64,
+    pub owner_hash: str,
+    pub in_tx: bool,
+    pub tx_objs: Vec<StagedObj>,
+    pub tx_pkgs: Vec<StagedPkg>,
+}
+
+const MAX_BLOB_CACHE_ENTRIES: u64 = 256
+const MAX_BLOB_CACHE_BYTES: u64 = 32 * 1024 * 1024
+const MAX_SINGLE_CACHED_BLOB: u64 = 2 * 1024 * 1024
+const MAX_RENDER_ENTRIES: u64 = 512
+const MAX_RENDER_BYTES: u64 = 32 * 1024 * 1024
+
+fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA journal_mode = WAL;")?
+    let _ = db.exec("PRAGMA synchronous = NORMAL;")?
+    let _ = db.exec("PRAGMA cache_size = -16384;")?
+    let _ = db.exec("PRAGMA wal_autocheckpoint = 10000;")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS objects (key TEXT PRIMARY KEY, etag TEXT NOT NULL, data BLOB NOT NULL);")?
+}
+
+fn load_initial_caches(mut db: bsqlite.Database) -> (Map<str, str>, Map<str, PackageInfo>, Map<str, CachedToken>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let etags: Map<str, str> = Map.new()
+    let packages: Map<str, PackageInfo> = Map.new()
+    let tokens: Map<str, CachedToken> = Map.new()
+    // Load only keys & etags for all objects so multi-GB blobs are never preloaded into RAM.
+    let key_rows = db.query("SELECT key, etag FROM objects")?
+    for i in 0..key_rows.len() {
+        let key = match key_rows.cell(i, 0) {
+            .Some(v) => val_to_str(v),
+            .None => "",
+        }
+        let etag = match key_rows.cell(i, 1) {
+            .Some(v) => val_to_str(v),
+            .None => "",
+        }
+        etags.insert(move key, move etag)
+    }
+    let meta_rows = db.query("SELECT key, data FROM objects WHERE key LIKE 'packages/%' OR key LIKE 'tokens/%'")?
+    for i in 0..meta_rows.len() {
+        let key = match meta_rows.cell(i, 0) {
+            .Some(v) => val_to_str(v),
+            .None => "",
+        }
+        let data = match meta_rows.cell(i, 1) {
+            .Some(v) => val_to_bytes(v),
+            .None => [],
+        }
+        if key.starts_with("packages/") {
+            if (try std.json.decode_bytes<PackageInfo>(data)) is .Ok(pkg) {
+                packages.insert(key.clone(), move pkg)
+            }
+        } else if key.starts_with("tokens/") {
+            if (try std.json.decode_bytes<StoredToken>(data)) is .Ok(tok) {
+                let (exp_ms, exp_inv) = parse_token_expiry(tok.info.expiresAt)
+                let tid = tok.info.id.clone()
+                tokens.insert(move tid, CachedToken { verifier: tok.verifier, info: tok.info, expires_ms: exp_ms, expires_invalid: exp_inv })
+            }
+        }
+    }
+    (etags, packages, tokens)
+}
+
+fn parse_token_expiry(expires_at: Option<str>) -> (Option<i64>, bool) {
+    match expires_at {
+        .None => (.None, false),
+        .Some(s) => match parse_iso_ms(s) {
+            .Some(ms) => (.Some(ms), false),
+            .None => (.None, true),
+        },
+    }
+}
+
+pub fn store_open_with_owner(path: str, owner_key: str) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    let ok = try init_schema(mut db)
+    if ok is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    let loaded = try load_initial_caches(mut db)
+    match loaded {
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+        .Ok((etags, packages, tokens)) => {
+            let owner_hash = if owner_key.len() > 0 { sha256_hex(std.bytes.of_str(owner_key)) } else { "" }
+            Store {
+                db,
+                etags,
+                blob_cache: Map.new(),
+                blob_cache_bytes: 0,
+                packages,
+                tokens,
+                renders: Map.new(),
+                renders_bytes: 0,
+                owner_hash,
+                in_tx: false,
+                tx_objs: [],
+                tx_pkgs: [],
+            }
+        }
+    }
+}
+
+pub fn store_open_memory() -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    let ok = try init_schema(mut db)
+    if ok is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    Store {
+        db,
+        etags: Map.new(),
+        blob_cache: Map.new(),
+        blob_cache_bytes: 0,
+        packages: Map.new(),
+        tokens: Map.new(),
+        renders: Map.new(),
+        renders_bytes: 0,
+        owner_hash: "",
+        in_tx: false,
+        tx_objs: [],
+        tx_pkgs: [],
+    }
+}
+
+pub fn store_close(move store: Store) needs { std.sys.Fs } {
+    let Store {
+        db,
+        etags: _,
+        blob_cache: _,
+        blob_cache_bytes: _,
+        packages: _,
+        tokens: _,
+        renders: _,
+        renders_bytes: _,
+        owner_hash: _,
+        in_tx: _,
+        tx_objs: _,
+        tx_pkgs: _,
+    } = move store
+    bsqlite.Database.close(move db)
+}
+
+fn val_to_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(bs) => std.text.from_utf8(bs) catch { std.Malformed { .. } => "" },
+        .Blob(bs) => std.text.from_utf8(bs) catch { std.Malformed { .. } => "" },
+        _ => "",
+    }
+}
+
+fn val_to_bytes(v: bsqlite.OwnedVal) -> Vec<u8> {
+    match v {
+        .Blob(bs) => bs.clone(),
+        .Text(bs) => bs.clone(),
+        _ => [],
+    }
+}
+
+fn blob_cache_put(mut store: Store, key: str, move etag: str, move data: Vec<u8>) {
+    let sz = data.len()
+    if sz > MAX_SINGLE_CACHED_BLOB { return }
+    if store.blob_cache.remove(key) is .Some(old) {
+        if store.blob_cache_bytes >= old.data.len() {
+            store.blob_cache_bytes -= old.data.len()
+        } else {
+            store.blob_cache_bytes = 0
+        }
+    }
+    if store.blob_cache.len() >= MAX_BLOB_CACHE_ENTRIES || store.blob_cache_bytes + sz > MAX_BLOB_CACHE_BYTES {
+        store.blob_cache.clear()
+        store.blob_cache_bytes = 0
+    }
+    store.blob_cache_bytes += sz
+    store.blob_cache.insert(key.clone(), StoredObj { etag, data })
+}
+
+pub fn store_render_put(mut store: Store, key: str, move entry: RenderedEntry) {
+    let sz = entry.body.len()
+    if sz > MAX_RENDER_BYTES / 4 { return }
+    if store.renders.remove(key) is .Some(old) {
+        if store.renders_bytes >= old.body.len() {
+            store.renders_bytes -= old.body.len()
+        } else {
+            store.renders_bytes = 0
+        }
+    }
+    if store.renders.len() >= MAX_RENDER_ENTRIES || store.renders_bytes + sz > MAX_RENDER_BYTES {
+        store.renders.clear()
+        store.renders_bytes = 0
+    }
+    store.renders_bytes += sz
+    store.renders.insert(key.clone(), move entry)
+}
+
+fn invalidate_pkg_renders(mut store: Store, fmt_s: str, name_s: str) {
+    let ks: Vec<str> = [
+        "$fmt_s:full:$name_s",
+        "$fmt_s:abbrev:$name_s",
+        "$fmt_s:html:$name_s",
+        "$fmt_s:json:$name_s",
+        "$fmt_s:meta:$name_s",
+    ]
+    for i in 0..ks.len() {
+        if store.renders.remove(ks[i]) is .Some(old) {
+            if store.renders_bytes >= old.body.len() {
+                store.renders_bytes -= old.body.len()
+            } else {
+                store.renders_bytes = 0
+            }
+        }
+    }
+}
+
+pub fn store_begin(mut store: Store) needs { std.sys.Fs } fails { HttpErr } {
+    store.tx_objs.clear()
+    store.tx_pkgs.clear()
+    let _ = store.db.exec("BEGIN IMMEDIATE") catch {
+        _ => { fail http_err(500, "Storage begin error") }
+    }
+    store.in_tx = true
+}
+
+pub fn store_commit(mut store: Store) needs { std.sys.Fs } fails { HttpErr } {
+    let res = try store.db.exec("COMMIT")
+    if res is .Err(_) {
+        let _ = try store.db.exec("ROLLBACK")
+        store.tx_objs.clear()
+        store.tx_pkgs.clear()
+        store.in_tx = false
+        fail http_err(500, "Storage commit error")
+    }
+    store.in_tx = false
+    for i in 0..store.tx_objs.len() {
+        let k = store.tx_objs[i].key.clone()
+        let e = store.tx_objs[i].etag.clone()
+        let d = store.tx_objs[i].data.clone()
+        store.etags.insert(k.clone(), e.clone())
+        if d.len() <= MAX_SINGLE_CACHED_BLOB {
+            blob_cache_put(mut store, k, move e, move d)
+        }
+    }
+    for i in 0..store.tx_pkgs.len() {
+        let k = store.tx_pkgs[i].key.clone()
+        let doc = store.tx_pkgs[i].doc.clone()
+        let fmt_s = doc.format.clone()
+        let name_s = doc.name.clone()
+        store.packages.insert(move k, move doc)
+        invalidate_pkg_renders(mut store, fmt_s, name_s)
+    }
+    store.tx_objs.clear()
+    store.tx_pkgs.clear()
+}
+
+pub fn store_rollback(mut store: Store) needs { std.sys.Fs } {
+    store.tx_objs.clear()
+    store.tx_pkgs.clear()
+    store.in_tx = false
+    let _ = try store.db.exec("ROLLBACK")
+}
+
+pub fn store_get(mut store: Store, key: str) -> Option<StoredObj> needs { std.sys.Fs } fails { HttpErr } {
+    if store.in_tx {
+        let i = store.tx_objs.len()
+        while i > 0 {
+            i -= 1
+            if store.tx_objs[i].key == key {
+                return .Some(StoredObj { etag: store.tx_objs[i].etag.clone(), data: store.tx_objs[i].data.clone() })
+            }
+        }
+    }
+    if store.blob_cache.get_view(key) is .Some(v) {
+        return .Some(StoredObj { etag: v.etag.clone(), data: v.data.clone() })
+    }
+    if !store.etags.contains(key) {
+        return .None
+    }
+    let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(key))]
+    let rows = store.db.query_params("SELECT etag, data FROM objects WHERE key = ?", params) catch {
+        _ => { fail http_err(500, "Storage read error") }
+    }
+    if rows.len() == 0 { return .None }
+    let etag = match rows.cell(0, 0) {
+        .Some(v) => val_to_str(v),
+        .None => "",
+    }
+    let data = match rows.cell(0, 1) {
+        .Some(v) => val_to_bytes(v),
+        .None => [],
+    }
+    if data.len() <= MAX_SINGLE_CACHED_BLOB {
+        let e2 = etag.clone()
+        let d2 = data.clone()
+        blob_cache_put(mut store, key, move e2, move d2)
+    }
+    .Some(StoredObj { etag, data })
+}
+
+pub fn store_get_range(mut store: Store, key: str, offset: u64, length: u64) -> Option<StoredObj> needs { std.sys.Fs } fails { HttpErr } {
+    if store.blob_cache.get_view(key) is .Some(v) {
+        let total = v.data.len()
+        if offset >= total {
+            return .Some(StoredObj { etag: v.etag.clone(), data: [] })
+        }
+        let avail = total - offset
+        let take = if length < avail { length } else { avail }
+        let sliced = v.data.slice(offset, offset + take)
+        return .Some(StoredObj { etag: v.etag.clone(), data: move sliced })
+    }
+    if !store.etags.contains(key) {
+        return .None
+    }
+    let start_1 = if offset > (std.i64.MAX.to_u64() - 1) { std.i64.MAX } else { (offset + 1).to_i64() }
+    let len_i = if length > std.i64.MAX.to_u64() { std.i64.MAX } else { length.to_i64() }
+    let params: Vec<bsqlite.OwnedVal> = [
+        .Int(start_1),
+        .Int(len_i),
+        .Text(std.bytes.of_str(key)),
+    ]
+    let rows = store.db.query_params("SELECT etag, substr(data, ?, ?) FROM objects WHERE key = ?", params) catch {
+        _ => { fail http_err(500, "Storage read error") }
+    }
+    if rows.len() == 0 { return .None }
+    let etag = match rows.cell(0, 0) {
+        .Some(v) => val_to_str(v),
+        .None => "",
+    }
+    let data = match rows.cell(0, 1) {
+        .Some(v) => val_to_bytes(v),
+        .None => [],
+    }
+    .Some(StoredObj { etag, data })
+}
+
+pub fn store_has_key(store: Store, key: str) -> bool {
+    if store.in_tx {
+        for i in 0..store.tx_objs.len() {
+            if store.tx_objs[i].key == key { return true }
+        }
+    }
+    store.etags.contains(key)
+}
+
+pub fn store_get_pkg(store: Store, key: str) -> Option<PackageInfo> {
+    if store.in_tx {
+        let i = store.tx_pkgs.len()
+        while i > 0 {
+            i -= 1
+            if store.tx_pkgs[i].key == key {
+                return .Some(store.tx_pkgs[i].doc.clone())
+            }
+        }
+    }
+    store.packages.lookup(key)
+}
+
+pub fn store_get_pkg_etag(store: Store, key: str) -> Option<str> {
+    if store.in_tx {
+        let i = store.tx_objs.len()
+        while i > 0 {
+            i -= 1
+            if store.tx_objs[i].key == key {
+                return .Some(store.tx_objs[i].etag.clone())
+            }
+        }
+    }
+    store.etags.lookup(key)
+}
+
+pub fn store_put_pkg(mut store: Store, key: str, move doc: PackageInfo, expected: Option<str>) -> bool needs { std.sys.Fs, std.sys.Random } fails { HttpErr } {
+    let serialized = std.json.encode(doc)
+    if serialized.len() > 4 * 1024 * 1024 {
+        fail http_err(413, "Package metadata exceeded the limit")
+    }
+    let ok = store_put_str(mut store, key, serialized, expected)?
+    if ok {
+        if store.in_tx {
+            store.tx_pkgs.push(StagedPkg { key: key.clone(), doc: move doc })
+        } else {
+            let fmt_s = doc.format.clone()
+            let name_s = doc.name.clone()
+            store.packages.insert(key.clone(), move doc)
+            invalidate_pkg_renders(mut store, fmt_s, name_s)
+        }
+    }
+    ok
+}
+
+pub fn store_put_token(mut store: Store, move record: StoredToken) -> bool needs { std.sys.Fs, std.sys.Random } fails { HttpErr } {
+    let id = record.info.id.clone()
+    let encoded = std.json.encode(record)
+    let ok = store_put_str(mut store, "tokens/$id", encoded, .None)?
+    if ok {
+        let (exp_ms, exp_inv) = parse_token_expiry(record.info.expiresAt)
+        store.tokens.insert(move id, CachedToken { verifier: record.verifier, info: record.info, expires_ms: exp_ms, expires_invalid: exp_inv })
+    }
+    ok
+}
+
+pub fn store_delete_token(mut store: Store, id: str) needs { std.sys.Fs } fails { HttpErr } {
+    store_delete(mut store, "tokens/$id")?
+    let _ = store.tokens.remove(id)
+}
+
+pub fn store_put(mut store: Store, key: str, move data: Vec<u8>, expected: Option<str>) -> bool needs { std.sys.Fs, std.sys.Random } fails { HttpErr } {
+    // Fast-path CAS check against index (including staged tx writes) before touching SQLite
+    let current_etag = store_get_pkg_etag(store, key)
+    match expected {
+        .None => {
+            if current_etag is .Some(_) { return false }
+        }
+        .Some(exp) => {
+            match current_etag {
+                .Some(cur) => {
+                    if cur != exp { return false }
+                }
+                .None => { return false }
+            }
+        }
+    }
+    let etag = random_hex_id()?
+    let mem_data: Vec<u8> = if data.len() <= MAX_SINGLE_CACHED_BLOB { data.clone() } else { [] }
+    let cache_eligible = data.len() <= MAX_SINGLE_CACHED_BLOB
+    match expected {
+        .None => {
+            let params: Vec<bsqlite.OwnedVal> = [
+                .Text(std.bytes.of_str(key)),
+                .Text(std.bytes.of_str(etag)),
+                .Blob(move data),
+            ]
+            let n = store.db.exec_params("INSERT OR IGNORE INTO objects(key, etag, data) VALUES(?, ?, ?)", params) catch {
+                _ => { fail http_err(500, "Storage write error") }
+            }
+            if n == 1 {
+                if store.in_tx {
+                    store.tx_objs.push(StagedObj { key: key.clone(), etag, data: move mem_data })
+                } else {
+                    store.etags.insert(key.clone(), etag.clone())
+                    if cache_eligible {
+                        let e2 = etag.clone()
+                        blob_cache_put(mut store, key, move e2, move mem_data)
+                    }
+                }
+                return true
+            }
+            false
+        }
+        .Some(exp) => {
+            let params: Vec<bsqlite.OwnedVal> = [
+                .Text(std.bytes.of_str(etag)),
+                .Blob(move data),
+                .Text(std.bytes.of_str(key)),
+                .Text(std.bytes.of_str(exp)),
+            ]
+            let n = store.db.exec_params("UPDATE objects SET etag = ?, data = ? WHERE key = ? AND etag = ?", params) catch {
+                _ => { fail http_err(500, "Storage update error") }
+            }
+            if n == 1 {
+                if store.in_tx {
+                    store.tx_objs.push(StagedObj { key: key.clone(), etag, data: move mem_data })
+                } else {
+                    store.etags.insert(key.clone(), etag.clone())
+                    if cache_eligible {
+                        let e2 = etag.clone()
+                        blob_cache_put(mut store, key, move e2, move mem_data)
+                    } else {
+                        let _ = store.blob_cache.remove(key)
+                    }
+                }
+                return true
+            }
+            false
+        }
+    }
+}
+
+pub fn store_put_str(mut store: Store, key: str, text: str, expected: Option<str>) -> bool needs { std.sys.Fs, std.sys.Random } fails { HttpErr } {
+    store_put(mut store, key, move std.bytes.of_str(text), expected)?
+}
+
+pub fn store_delete(mut store: Store, key: str) needs { std.sys.Fs } fails { HttpErr } {
+    if !store.etags.contains(key) { return }
+    let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(key))]
+    let _ = store.db.exec_params("DELETE FROM objects WHERE key = ?", params) catch {
+        _ => { fail http_err(500, "Storage delete error") }
+    }
+    let _ = store.etags.remove(key)
+    if store.blob_cache.remove(key) is .Some(old) {
+        if store.blob_cache_bytes >= old.data.len() {
+            store.blob_cache_bytes -= old.data.len()
+        } else {
+            store.blob_cache_bytes = 0
+        }
+    }
+    if key.starts_with("packages/") {
+        if store.packages.remove(key) is .Some(old_pkg) {
+            invalidate_pkg_renders(mut store, old_pkg.format, old_pkg.name)
+        }
+    }
+}
+
+pub fn store_keys(store: Store, prefix: str) -> Vec<str> {
+    let keys = store.etags.keys_view()
+    let out: Vec<str> = []
+    for i in 0..keys.len {
+        if keys[i].starts_with(prefix) {
+            out.push(keys[i].clone())
+        }
+    }
+    out.sort()
+    out
+}

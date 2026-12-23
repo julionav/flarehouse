@@ -1,0 +1,362 @@
+namespace flarehouse
+
+fn npm_tarball_filename(name: str, version: str) -> str {
+    let slash: Option<u64> = try { .Some(name.find("/")?) } catch { NotFound { .. } => .None }
+    let short = match slash {
+        .Some(idx) => name[(idx + 1)..name.len()].clone(),
+        .None => name.clone(),
+    }
+    "$short-$version.tgz"
+}
+
+fn npm_tarball_url(base: str, name: str, version: str) -> str {
+    let fname = npm_tarball_filename(name, version)
+    "$base/$name/-/$fname"
+}
+
+fn npm_validate_tgz(tgz: [u8], expected_name: str, expected_version: str) fails { HttpErr } {
+    let raw = std.compress.gzip.decompress(tgz, 64 * 1024 * 1024) catch {
+        _ => { fail http_err(400, "Invalid gzip tarball") }
+    }
+    let r = tar.Reader.new()
+    r.push(raw)
+    r.finish()
+    let has_pkg_json = false
+    let capture_pkg = false
+    let pkg_buf = std.bytes.Bytes.new()
+    let top_dir = ""
+    let entries: u64 = 0
+    let symlinks: Set<str> = Set.new()
+    while true {
+        let step = r.next() catch { _ => { fail http_err(400, "Invalid tar archive") } }
+        match step {
+            .Entry { header } => {
+                entries += 1
+                if entries > 10_000 { fail http_err(400, "Tarball exceeds maximum allowed file count") }
+                capture_pkg = false
+                if header.kind == .Directory && (header.path == "." || header.path == "./") {
+                    let _ = r.skip_data()
+                    continue
+                }
+                let clean = validate_archive_entry_path(header.path)?
+                let parts = clean.split("/")
+                if top_dir.len() == 0 {
+                    top_dir = parts[0].clone()
+                } else if parts[0] != top_dir {
+                    fail http_err(400, "Tarball must contain a single top-level directory")
+                }
+                if parts.len() > 1 {
+                    let prefix_acc = parts[0].clone()
+                    for pi in 1..(parts.len() - 1) {
+                        if symlinks.contains(prefix_acc) { fail http_err(400, "Tarball entry traverses through a symlink") }
+                        prefix_acc = "$prefix_acc/${parts[pi]}"
+                    }
+                    if symlinks.contains(prefix_acc) { fail http_err(400, "Tarball entry traverses through a symlink") }
+                }
+                if header.kind == .Symlink || header.kind == .Hardlink {
+                    let target = validate_tar_link_target(clean, header.link, top_dir, header.kind == .Hardlink)?
+                    if symlinks.contains(target) { fail http_err(400, "Tarball contains chained symlink target") }
+                    if header.kind == .Symlink { let _ = symlinks.insert(clean.clone()) }
+                }
+                if header.kind == .Regular && parts.len() == 2 && parts[1] == "package.json" {
+                    if has_pkg_json { fail http_err(400, "Duplicate package.json in tarball") }
+                    if header.size > 1024 * 1024 { fail http_err(400, "package.json exceeds size limit") }
+                    has_pkg_json = true
+                    capture_pkg = true
+                    pkg_buf.clear()
+                } else {
+                    let _ = r.skip_data()
+                }
+            }
+            .Data { at, len } => {
+                if capture_pkg {
+                    if pkg_buf.len() + len > 1024 * 1024 { fail http_err(400, "package.json exceeds size limit") }
+                    pkg_buf.push_bytes(r.buffer()[at..(at + len)])
+                }
+            }
+            .EntryEnd => {
+                if capture_pkg {
+                    capture_pkg = false
+                    let pc = std.json.Cursor.new(pkg_buf.view_of())
+                    let pn = pc.opt_str("name") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid package.json in tarball") } }
+                    let pv = pc.opt_str("version") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid package.json in tarball") } }
+                    let .Some(pns) = pn else { fail http_err(400, "Tarball package.json missing name") }
+                    let .Some(pvs) = pv else { fail http_err(400, "Tarball package.json missing version") }
+                    if pns != expected_name || pvs != expected_version {
+                        fail http_err(400, "Tarball package.json name or version mismatch")
+                    }
+                }
+            }
+            .End => { break }
+            .NeedMore => { fail http_err(400, "Truncated tar archive") }
+        }
+    }
+    if !has_pkg_json { fail http_err(400, "Tarball missing package/package.json") }
+}
+
+fn npm_render_packument(pkg: PackageInfo, base: str, abbreviated: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"name\":")
+    json_push_str(mut out, pkg.name)
+    out.push_str(",\"dist-tags\":{")
+    for i in 0..pkg.tags.len() {
+        if i > 0 { out.push_byte(',') }
+        json_push_str(mut out, pkg.tags[i].tag)
+        out.push_byte(':')
+        json_push_str(mut out, pkg.tags[i].version)
+    }
+    out.push_str("},\"versions\":{")
+    let first = true
+    for i in 0..pkg.releases.len() {
+        let r = pkg.releases[i]
+        if r.yanked { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        json_push_str(mut out, r.version)
+        out.push_str(":{\"name\":")
+        json_push_str(mut out, pkg.name)
+        out.push_str(",\"version\":")
+        json_push_str(mut out, r.version)
+        let tb_url = npm_tarball_url(base, pkg.name, r.version)
+        let sha1_val = ""
+        let integrity_val = ""
+        if r.metadataJson.len() > 2 {
+            let mc = std.json.Cursor.new(std.bytes.of_str(r.metadataJson))
+            let s1 = mc.opt_str("shasum") catch { std.json.Bad { .. } => .None }
+            if s1 is .Some(v) { sha1_val = v }
+            let s5 = mc.opt_str("integrity") catch { std.json.Bad { .. } => .None }
+            if s5 is .Some(v) { integrity_val = v }
+        }
+        out.push_str(",\"dist\":{\"tarball\":")
+        json_push_str(mut out, tb_url)
+        if sha1_val.len() > 0 {
+            out.push_str(",\"shasum\":")
+            json_push_str(mut out, sha1_val)
+        }
+        if integrity_val.len() > 0 {
+            out.push_str(",\"integrity\":")
+            json_push_str(mut out, integrity_val)
+        }
+        out.push_str("}}")
+    }
+    if abbreviated {
+        out.push_str("},\"modified\":")
+        json_push_str(mut out, pkg.updatedAt)
+        out.push_byte('}')
+    } else {
+        out.push_str("},\"time\":{\"modified\":")
+        json_push_str(mut out, pkg.updatedAt)
+        for i in 0..pkg.releases.len() {
+            out.push_byte(',')
+            json_push_str(mut out, pkg.releases[i].version)
+            out.push_byte(':')
+            json_push_str(mut out, pkg.releases[i].createdAt)
+        }
+        out.push_str("}}")
+    }
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+fn npm_handle_publish(mut store: Store, user: Identity, req: ReqCtx, route_name: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    reg_require(user, .Npm, "publish", route_name)?
+    let cur = std.json.Cursor.new(req.body)
+    let body_name = cur.opt_str("name") catch { std.json.Bad { .. } => { fail http_err(400, "Invalid npm publish JSON") } }
+    let .Some(bn) = body_name else { fail http_err(400, "Missing package name") }
+    if bn != route_name { fail http_err(400, "Package name mismatch") }
+
+    // Extract single version from "versions"
+    let vers_cur = cur.field("versions") catch { std.json.Bad { .. } => { fail http_err(400, "Missing versions") } }
+    let vc = vers_cur
+    let ver_name = ""
+    let ver_count: u64 = 0
+    while true {
+        let f = vc.next_field() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid versions") } }
+        let .Some(fld) = f else { break }
+        ver_name = fld.key_str() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid version key") } }
+        ver_count += 1
+    }
+    if ver_count != 1 { fail http_err(400, "Exactly one version required") }
+
+    // Extract dist-tags
+    let tags: Vec<TagEntry> = []
+    let dt_opt = cur.opt_field("dist-tags") catch { std.json.Bad { .. } => .None }
+    if dt_opt is .Some(dtc) {
+        let c = dtc
+        while true {
+            let f = c.next_field() catch { std.json.Bad { .. } => { break } }
+            let .Some(fld) = f else { break }
+            let tk = fld.key_str() catch { std.json.Bad { .. } => { continue } }
+            let tv = fld.value.as_str() catch { std.json.Bad { .. } => { continue } }
+            if tv == ver_name {
+                tags.push(TagEntry { tag: tk, version: tv })
+            }
+        }
+    }
+
+    // Extract single attachment from "_attachments"
+    let att_cur = cur.field("_attachments") catch { std.json.Bad { .. } => { fail http_err(400, "Missing _attachments") } }
+    let ac = att_cur
+    let tgz_b64 = ""
+    while true {
+        let f = ac.next_field() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid _attachments") } }
+        let .Some(fld) = f else { break }
+        let d = fld.value.opt_str("data") catch { std.json.Bad { .. } => .None }
+        if d is .Some(ds) {
+            tgz_b64 = ds
+            break
+        }
+    }
+    if tgz_b64.len() == 0 { fail http_err(400, "Missing tarball attachment data") }
+    let tgz_bytes = std.enc.base64_decode_vec(std.bytes.of_str(tgz_b64), .Standard) catch {
+        std.Malformed { .. } => { fail http_err(400, "Invalid base64 tarball") }
+    }
+    npm_validate_tgz(tgz_bytes, route_name, ver_name)?
+
+    let shasum = sha1_hex(tgz_bytes)
+    let integrity = sha512_sri(tgz_bytes)
+    let meta = std.bytes.Bytes.with_capacity(256)
+    meta.push_str("{\"shasum\":")
+    json_push_str(mut meta, shasum)
+    meta.push_str(",\"integrity\":")
+    json_push_str(mut meta, integrity)
+    meta.push_byte('}')
+    let meta_str = meta.to_str() catch { std.Malformed { .. } => "{}" }
+
+    let fname = npm_tarball_filename(route_name, ver_name)
+    let input = PublishInput {
+        name: route_name.clone(),
+        version: ver_name,
+        metadata_json: meta_str,
+        files: [PublishFile { name: fname, data: move tgz_bytes, content_type: "application/gzip" }],
+        append: false,
+        retag_existing: false,
+        tags: move tags,
+    }
+    let _ = reg_publish(mut store, user, .Npm, move input)?
+    json_response(201, "{\"ok\":true,\"id\":${std.json.encode(route_name)},\"rev\":\"1-0\"}")
+}
+
+pub fn handle_npm(mut store: Store, user: Identity, req: ReqCtx, base: str, sub_path: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    let is_read = req.method == .Get || req.method == .Head
+    let trimmed = if sub_path.starts_with("/") { sub_path[1..sub_path.len()].clone() } else { sub_path.clone() }
+
+    if trimmed.len() == 0 {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        return json_response(200, "{\"ok\":true,\"registry\":\"flarehouse\"}")
+    }
+    if trimmed == "-/ping" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        return json_response(200, "{}")
+    }
+    if trimmed == "-/whoami" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        return json_response(200, "{\"username\":${std.json.encode(user.id)}}")
+    }
+    if trimmed == "-/v1/search" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let q = ascii_lower(parse_query_param(req.query, "text") ?? "")
+        let pkgs = reg_list(store, user, .Npm)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"objects\":[")
+        let count: u64 = 0
+        for i in 0..pkgs.len() {
+            let p = pkgs[i]
+            if q.len() > 0 && !ascii_lower(p.name).contains(q) { continue }
+            if count > 0 { out.push_byte(',') }
+            let ver = if p.releases.len() > 0 { p.releases[p.releases.len() - 1].version.clone() } else { "0.0.0" }
+            out.push_str("{\"package\":{\"name\":")
+            json_push_str(mut out, p.name)
+            out.push_str(",\"version\":")
+            json_push_str(mut out, ver)
+            out.push_str("}}")
+            count += 1
+        }
+        out.push_str("],\"total\":")
+        out.push_u64(count)
+        out.push_byte('}')
+        let body = out.to_str() catch { std.Malformed { .. } => "{\"objects\":[],\"total\":0}" }
+        return json_response(200, move body)
+    }
+
+    // Dist-tags: -/package/<pkg>/dist-tags[/:tag]
+    if trimmed.starts_with("-/package/") {
+        let rest = trimmed[10..trimmed.len()].clone()
+        let dt_pos: Option<u64> = try { .Some(rest.find("/dist-tags")?) } catch { NotFound { .. } => .None }
+        let .Some(idx) = dt_pos else { fail http_err(404, "Not found") }
+        let pkg_name = url_decode(rest[0..idx].clone())?
+        let after = rest[(idx + 10)..rest.len()].clone()
+        if after.len() == 0 {
+            if is_read {
+                let .Some(pkg) = reg_get(store, user, .Npm, pkg_name)? else { fail http_err(404, "Not found") }
+                let out = std.bytes.Bytes.with_capacity(128)
+                out.push_byte('{')
+                for i in 0..pkg.tags.len() {
+                    if i > 0 { out.push_byte(',') }
+                    json_push_str(mut out, pkg.tags[i].tag)
+                    out.push_byte(':')
+                    json_push_str(mut out, pkg.tags[i].version)
+                }
+                out.push_byte('}')
+                let body = out.to_str() catch { std.Malformed { .. } => "{}" }
+                return json_response(200, move body)
+            }
+            fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD")
+        }
+        if after.starts_with("/") {
+            let tag = url_decode(after[1..after.len()].clone())?
+            if req.method == .Put {
+                let ver = std.json.decode_bytes<str>(req.body) catch {
+                    std.json.Bad { .. } => { fail http_err(400, "Dist-tag body must be a JSON version string") }
+                }
+                reg_set_tags(mut store, user, .Npm, pkg_name, [TagChange { tag, version: .Some(ver), has_expected: false, expected: .None }])?
+                return json_response(200, "{\"ok\":true}")
+            }
+            if req.method == .Delete {
+                reg_set_tags(mut store, user, .Npm, pkg_name, [TagChange { tag, version: .None, has_expected: false, expected: .None }])?
+                return json_response(200, "{\"ok\":true}")
+            }
+            fail http_err_hdr(405, "Method not allowed", "Allow", "PUT, DELETE")
+        }
+        fail http_err(404, "Not found")
+    }
+
+    // Tarball download: /<name>/-/<file>.tgz or /@scope/<pkg>/-/<file>.tgz
+    let tb_pos: Option<u64> = try { .Some(trimmed.find("/-/")?) } catch { NotFound { .. } => .None }
+    if tb_pos is .Some(idx) {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let pkg_name = url_decode(trimmed[0..idx].clone())?
+        let fname = url_decode(trimmed[(idx + 3)..trimmed.len()].clone())?
+        if !fname.ends_with(".tgz") { fail http_err(404, "Not found") }
+        let slash_opt: Option<u64> = try { .Some(pkg_name.find("/")?) } catch { NotFound { .. } => .None }
+        let short = match slash_opt {
+            .Some(si) => pkg_name[(si + 1)..pkg_name.len()].clone(),
+            .None => pkg_name.clone(),
+        }
+        let prefix = "$short-"
+        if !fname.starts_with(prefix) { fail http_err(404, "Not found") }
+        let version = fname[prefix.len()..(fname.len() - 4)].clone()
+        return reg_download(mut store, user, .Npm, pkg_name, version, fname, req.if_none_match, req.range_hdr, req.if_range, req.method == .Head)?
+    }
+
+    // Package packument or publish: /<encoded-name>
+    let pkg_name = url_decode(trimmed)?
+    if is_read {
+        reg_require(user, .Npm, "read", pkg_name)?
+        let abbrev = match req.accept_hdr {
+            .Some(a) => ascii_lower(a).contains("application/vnd.npm.install-v1+json"),
+            .None => false,
+        }
+        let ct = if abbrev { "application/vnd.npm.install-v1+json; charset=utf-8" } else { "application/json; charset=utf-8" }
+        let ck = if abbrev { "npm:abbrev:$pkg_name" } else { "npm:full:$pkg_name" }
+        if store.renders.contains(ck) {
+            return respond_cached(mut store, req, ck, ct, "")
+        }
+        let .Some(pkg) = reg_get(store, user, .Npm, pkg_name)? else { fail http_err(404, "Not found") }
+        let body = npm_render_packument(pkg, base, abbrev)
+        return respond_cached(mut store, req, ck, ct, body)
+    }
+    if req.method == .Put {
+        return npm_handle_publish(mut store, user, req, pkg_name)?
+    }
+    fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD, PUT")
+}

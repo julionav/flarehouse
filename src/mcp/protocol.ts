@@ -242,7 +242,7 @@ async function dispatchMessage(raw: unknown, registryFor: RegistryProvider): Pro
         }
     }
   } catch (err) {
-    if (err instanceof HttpError && err.status === 401) {
+    if (err instanceof HttpError && (err.status === 401 || err.status === 413)) {
       throw err
     }
     if (err instanceof McpRpcError) {
@@ -261,14 +261,22 @@ async function dispatchBatch(
   const outcomes: DispatchOutcome[] = Array.from({ length: items.length })
   let nextIndex = 0
   let remaining = 4 * 1024 * 1024
+  let fatal: unknown = null
   const workerCount = Math.min(MAX_BATCH_CONCURRENCY, items.length)
 
   async function worker(): Promise<void> {
     while (true) {
+      if (fatal) return
       const idx = nextIndex
       if (idx >= items.length) return
       nextIndex += 1
-      const outcome = await dispatchMessage(items[idx], registryFor)
+      let outcome: DispatchOutcome
+      try {
+        outcome = await dispatchMessage(items[idx], registryFor)
+      } catch (err) {
+        fatal = err
+        return
+      }
       if (outcome.response) {
         remaining -= new TextEncoder().encode(JSON.stringify(outcome.response)).byteLength
         if (remaining < 0) {
@@ -287,6 +295,7 @@ async function dispatchBatch(
   }
 
   await Promise.all(Array.from({ length: workerCount }, () => worker()))
+  if (fatal) throw fatal
   return outcomes
 }
 
@@ -409,6 +418,9 @@ export async function handleMcp(request: Request, registryFor: RegistryProvider)
   } catch (err) {
     if (err instanceof HttpError && err.status === 401) {
       return jsonResponse({ error: 'Authentication required.' }, 401, headerVersion, err.headers)
+    }
+    if (err instanceof HttpError && err.status === 413) {
+      return invalidRequest(413, err.message, headerVersion)
     }
     return jsonResponse(
       rpcErrorResponse(null, JSON_RPC_ERRORS.INTERNAL_ERROR, 'Internal server error.'),

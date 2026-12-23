@@ -3,10 +3,63 @@ import { HttpError, type FileInfo, type PackageInfo } from '../../contract'
 import { segment } from '../../core/http'
 
 const DIST_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/
-const PEP440_RE =
-  /^v?(?:(?:[0-9]+)!)?(?:[0-9]+(?:\.[0-9]+)*)(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?$/i
+const PEP440_PARSE_RE =
+  /^v?(?:(?<epoch>[0-9]+)!)?(?<release>[0-9]+(?:\.[0-9]+)*)(?:[-_.]?(?<preL>a|b|c|rc|alpha|beta|pre|preview)[-_.]?(?<preN>[0-9]*))?(?:(?:-(?<postN1>[0-9]+))|(?:[-_.]?(?<postL>post|rev|r)[-_.]?(?<postN2>[0-9]*)))?(?:[-_.]?(?<devL>dev)[-_.]?(?<devN>[0-9]*))?(?:\+(?<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?$/i
 const SHA256_RE = /^[a-f0-9]{64}$/i
 const RESERVED_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
+
+const PRE_LABEL_MAP: Record<string, string> = {
+  a: 'a',
+  alpha: 'a',
+  b: 'b',
+  beta: 'b',
+  c: 'rc',
+  pre: 'rc',
+  preview: 'rc',
+  rc: 'rc',
+}
+
+function normalizeInt(raw: string | undefined): string {
+  if (!raw) return '0'
+  const trimmed = raw.replace(/^0+(?=\d)/, '')
+  return trimmed.length > 0 ? trimmed : '0'
+}
+
+export function canonicalizePep440Version(raw: string): string | null {
+  const m = PEP440_PARSE_RE.exec(raw)
+  if (!m?.groups) return null
+  const { epoch, release, preL, preN, postN1, postL, postN2, devL, devN, local } = m.groups
+  let out = ''
+  if (epoch !== undefined) {
+    const ep = normalizeInt(epoch)
+    if (ep !== '0') out += `${ep}!`
+  }
+  out += release
+    .split('.')
+    .map((p) => normalizeInt(p))
+    .join('.')
+  if (preL !== undefined) {
+    const mapped = PRE_LABEL_MAP[preL.toLowerCase()]
+    if (!mapped) return null
+    out += `${mapped}${normalizeInt(preN)}`
+  }
+  if (postN1 !== undefined) {
+    out += `.post${normalizeInt(postN1)}`
+  } else if (postL !== undefined) {
+    out += `.post${normalizeInt(postN2)}`
+  }
+  if (devL !== undefined) {
+    out += `.dev${normalizeInt(devN)}`
+  }
+  if (local !== undefined) {
+    const localParts = local
+      .toLowerCase()
+      .split(/[-_.]/)
+      .map((part) => (/^[0-9]+$/.test(part) ? normalizeInt(part) : part))
+    out += `+${localParts.join('.')}`
+  }
+  return out
+}
 
 export const SIMPLE_JSON_TYPE = 'application/vnd.pypi.simple.v1+json'
 export const SIMPLE_HTML_TYPE = 'application/vnd.pypi.simple.v1+html'
@@ -28,10 +81,14 @@ export function normalizePackageName(raw: string): string {
 }
 
 export function validatePep440Version(raw: string): string {
-  if (raw.length === 0 || raw.length > 128 || !PEP440_RE.test(raw) || isReservedName(raw)) {
+  if (raw.length === 0 || raw.length > 128 || isReservedName(raw)) {
     throw new HttpError(400, 'Invalid package version')
   }
-  return segment(raw, 'version')
+  const canonical = canonicalizePep440Version(raw)
+  if (!canonical || canonical.length > 128 || isReservedName(canonical)) {
+    throw new HttpError(400, 'Invalid package version')
+  }
+  return segment(canonical, 'version')
 }
 
 export function decodeSegment(raw: string, label: string): string {
@@ -51,7 +108,7 @@ export function decodeSegment(raw: string, label: string): string {
 }
 
 export function versionToken(value: string): string {
-  return value.toLowerCase().replace(/^v/, '').replaceAll('_', '-')
+  return canonicalizePep440Version(value) ?? value.toLowerCase().replace(/^v/, '').replaceAll('_', '-')
 }
 
 export type DistributionKind = 'wheel' | 'sdist-targz' | 'sdist-zip'

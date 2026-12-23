@@ -18,6 +18,7 @@ export interface ValidatedTarball {
   readonly unpackedSize: number
   readonly hasBindingGyp: boolean
   readonly hasShrinkwrap: boolean
+  readonly packageJson: Record<string, unknown>
 }
 
 export interface ExpectedIntegrity {
@@ -30,7 +31,7 @@ async function streamGunzipAndValidate(
   expectedName: string,
   expectedVersion: string,
   limits?: TarballLimits,
-): Promise<TarStreamValidator> {
+): Promise<{ readonly tar: TarStreamValidator; readonly packageJson: Record<string, unknown> }> {
   const tar = new TarStreamValidator(limits)
   const ds = new DecompressionStream('gzip')
   const writer = ds.writable.getWriter()
@@ -71,8 +72,8 @@ async function streamGunzipAndValidate(
   }
 
   await writePromise
-  tar.finish(expectedName, expectedVersion)
-  return tar
+  const packageJson = tar.finish(expectedName, expectedVersion)
+  return { tar, packageJson }
 }
 
 async function artifactDigest(algorithm: 'SHA-1' | 'SHA-256' | 'SHA-512', bytes: Artifact) {
@@ -97,11 +98,12 @@ export async function validateTarballAndIntegrity(
   }
 
   // Overlap native Web Crypto hashing with native streaming DecompressionStream('gzip')
-  const [sha1Bytes, sha512Bytes, tar] = await Promise.all([
+  const [sha1Bytes, sha512Bytes, validatedTar] = await Promise.all([
     artifactDigest('SHA-1', bytes),
     artifactDigest('SHA-512', bytes),
     streamGunzipAndValidate(bytes, expectedName, expectedVersion, limits),
   ])
+  const { tar, packageJson } = validatedTar
 
   const shasum = toHex(sha1Bytes)
   const integrity = `sha512-${toBase64(sha512Bytes)}`
@@ -120,6 +122,7 @@ export async function validateTarballAndIntegrity(
     unpackedSize: tar.unpackedSize,
     hasBindingGyp: tar.hasBindingGyp,
     hasShrinkwrap: tar.hasShrinkwrap,
+    packageJson,
   }
 }
 

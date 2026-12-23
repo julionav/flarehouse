@@ -1,6 +1,7 @@
 import { Schema } from 'effect'
 import * as UiSchema from 'effect/ui/UiSchema'
 import * as Html from 'effect/ui/html/Html'
+import * as HtmlSubscription from 'effect/ui/html/HtmlSubscription'
 import { SessionInfoSchema, ThemeModeSchema } from '../domain/schemas.ts'
 import { AppRoute } from '../routes.ts'
 import {
@@ -43,6 +44,10 @@ export const Header = Html.component({
   events: HeaderEvents,
 }).make({
   init: () => ({ mobileOpen: false }),
+  subscriptions: ({ model }) =>
+    model.mobileOpen
+      ? [HtmlSubscription.keySequences([{ key: 'Escape', message: HeaderMessage.ClosedMobileMenu() }])]
+      : [],
   update: {
     ToggledMobileMenu: ($) => $.evolve({ mobileOpen: (open) => !open }),
     ClosedMobileMenu: ($) => $.evolve({ mobileOpen: false }),
@@ -121,40 +126,44 @@ export const Header = Html.component({
               type: 'button',
               'aria-label': model.mobileOpen ? 'Close navigation menu' : 'Open navigation menu',
               'aria-expanded': model.mobileOpen ? 'true' : 'false',
+              'aria-controls': 'mobile-nav',
             })
             .on('click', HeaderMessage.ToggledMobileMenu())
             .children(model.mobileOpen ? CloseIcon(h, 18) : MenuIcon(h, 18)),
         ),
       ),
       model.mobileOpen
-        ? h.div.class('mobile-nav').children(
-            h.a
-              .class('nav-link')
-              .attrs({
-                href: AppRoute.Packages.href(),
-                'aria-current': activeSection === 'packages' ? 'page' : undefined,
-              })
-              .on('click', HeaderMessage.ClosedMobileMenu())
-              .children(PackageIcon(h, 15), 'Packages'),
-            h.a
-              .class('nav-link')
-              .attrs({
-                href: AppRoute.Tokens.href(),
-                'aria-current': activeSection === 'tokens' ? 'page' : undefined,
-              })
-              .on('click', HeaderMessage.ClosedMobileMenu())
-              .children(KeyIcon(h, 15), tokensLabel),
-            SourceLink(h, 'nav-link'),
-            h.div.class('mobile-session-row').children(
-              h.span.class('badge').children(session.owner ? 'Owner session' : `Token: ${session.id}`),
-              h.button
-                .class('btn btn-sm')
-                .attr('type', 'button')
-                .disabled(signingOut)
-                .on('click', HeaderMessage.ClickedSignOut())
-                .children(LogOutIcon(h, 14), signingOut ? 'Signing out…' : 'Sign out'),
-            ),
-          )
+        ? h.div
+            .attr('id', 'mobile-nav')
+            .class('mobile-nav')
+            .children(
+              h.a
+                .class('nav-link')
+                .attrs({
+                  href: AppRoute.Packages.href(),
+                  'aria-current': activeSection === 'packages' ? 'page' : undefined,
+                })
+                .on('click', HeaderMessage.ClosedMobileMenu())
+                .children(PackageIcon(h, 15), 'Packages'),
+              h.a
+                .class('nav-link')
+                .attrs({
+                  href: AppRoute.Tokens.href(),
+                  'aria-current': activeSection === 'tokens' ? 'page' : undefined,
+                })
+                .on('click', HeaderMessage.ClosedMobileMenu())
+                .children(KeyIcon(h, 15), tokensLabel),
+              SourceLink(h, 'nav-link'),
+              h.div.class('mobile-session-row').children(
+                h.span.class('badge').children(session.owner ? 'Owner session' : `Token: ${session.id}`),
+                h.button
+                  .class('btn btn-sm')
+                  .attr('type', 'button')
+                  .disabled(signingOut)
+                  .on('click', HeaderMessage.ClickedSignOut())
+                  .children(LogOutIcon(h, 14), signingOut ? 'Signing out…' : 'Sign out'),
+              ),
+            )
         : null,
     )
   },

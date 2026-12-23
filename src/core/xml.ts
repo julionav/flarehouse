@@ -40,26 +40,65 @@ function isNameCode(code: number): boolean {
   return code < 128 && NAME_CHAR[code] === 1
 }
 
+const MAX_ENTITY_LEN = 16
+
+function isValidXmlCodePoint(code: number): boolean {
+  if (!Number.isInteger(code)) return false
+  if (code === 0x9 || code === 0xa || code === 0xd) return true
+  if (code >= 0x20 && code <= 0xd7ff) return true
+  if (code >= 0xe000 && code <= 0xfffd) return true
+  if (code >= 0x10000 && code <= 0x10ffff) return true
+  return false
+}
+
 function unescapeEntities(input: string): string {
-  if (!input.includes('&')) return input
-  return input.replace(/&([^;\s]+);/g, (_match, entity: string) => {
-    if (Object.hasOwn(NAMED_ENTITIES, entity)) return NAMED_ENTITIES[entity]
-    if (entity.startsWith('#x') || entity.startsWith('#X')) {
-      const code = Number.parseInt(entity.slice(2), 16)
-      if (!Number.isInteger(code) || code <= 0 || code > 0x10ffff) {
+  const firstAmp = input.indexOf('&')
+  if (firstAmp === -1) return input
+  let out = input.slice(0, firstAmp)
+  let pos = firstAmp
+  while (pos < input.length) {
+    const semi = input.indexOf(';', pos + 1)
+    if (semi === -1 || semi - pos > MAX_ENTITY_LEN) {
+      throw new HttpError(400, 'Malformed XML entity reference')
+    }
+    const entity = input.slice(pos + 1, semi)
+    if (entity.length === 0 || /[\s&<]/.test(entity)) {
+      throw new HttpError(400, 'Malformed XML entity reference')
+    }
+    if (Object.hasOwn(NAMED_ENTITIES, entity)) {
+      out += NAMED_ENTITIES[entity]
+    } else if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const hex = entity.slice(2)
+      if (!/^[0-9a-fA-F]{1,6}$/.test(hex)) {
         throw new HttpError(400, 'Invalid XML character reference')
       }
-      return String.fromCodePoint(code)
-    }
-    if (entity.startsWith('#')) {
-      const code = Number.parseInt(entity.slice(1), 10)
-      if (!Number.isInteger(code) || code <= 0 || code > 0x10ffff) {
+      const code = Number.parseInt(hex, 16)
+      if (!isValidXmlCodePoint(code)) {
         throw new HttpError(400, 'Invalid XML character reference')
       }
-      return String.fromCodePoint(code)
+      out += String.fromCodePoint(code)
+    } else if (entity.startsWith('#')) {
+      const dec = entity.slice(1)
+      if (!/^[0-9]{1,7}$/.test(dec)) {
+        throw new HttpError(400, 'Invalid XML character reference')
+      }
+      const code = Number.parseInt(dec, 10)
+      if (!isValidXmlCodePoint(code)) {
+        throw new HttpError(400, 'Invalid XML character reference')
+      }
+      out += String.fromCodePoint(code)
+    } else {
+      throw new HttpError(400, 'Unsupported XML entity reference')
     }
-    throw new HttpError(400, 'Unsupported XML entity reference')
-  })
+    const nextAmp = input.indexOf('&', semi + 1)
+    if (nextAmp === -1) {
+      out += input.slice(semi + 1)
+      break
+    }
+    out += input.slice(semi + 1, nextAmp)
+    pos = nextAmp
+  }
+  return out
 }
 
 function localNameOf(tagName: string): string {
@@ -175,6 +214,9 @@ export function parseXml(bytes: Uint8Array): XmlElement {
         if (rawVal.includes('<')) throw new HttpError(400, 'Invalid character in XML attribute')
         attrCount++
         if (attrCount > MAX_ATTRIBUTES) throw new HttpError(400, 'Too many XML attributes')
+        if (Object.hasOwn(attributes, attrName)) {
+          throw new HttpError(400, 'Duplicate XML attribute')
+        }
         if (!Object.hasOwn(Object.prototype, attrName) && attrName !== 'prototype') {
           attributes[attrName] = unescapeEntities(rawVal)
         }
@@ -198,8 +240,8 @@ export function parseXml(bytes: Uint8Array): XmlElement {
         stack[stack.length - 1].children.push(element)
       }
 
+      if (stack.length + 1 > MAX_DEPTH) throw new HttpError(400, 'XML nesting depth exceeded')
       if (!selfClosing) {
-        if (stack.length + 1 > MAX_DEPTH) throw new HttpError(400, 'XML nesting depth exceeded')
         stack.push(element)
       }
       continue

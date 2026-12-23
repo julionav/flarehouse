@@ -1,0 +1,315 @@
+namespace flarehouse
+
+const HTML_CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+const ARTIFACT_CSP: str = "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'"
+const MAX_ASSET_BYTES: u64 = 4 * 1024 * 1024
+const MAX_API_BODY: u64 = 1024 * 1024
+const MAX_MCP_BODY: u64 = 262_144
+const MAX_UPLOAD_BODY: u64 = 64 * 1024 * 1024
+
+fn error_response(err: HttpErr) -> http.Response {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("{\"error\":")
+    json_push_str(mut out, err.message)
+    out.push_byte('}')
+    let body = out.to_str() catch { std.Malformed { .. } => "{\"error\":\"Internal error\"}" }
+    let r = json_response(err.status, move body)
+    if err.header_name.len() > 0 {
+        return r.with_header(err.header_name, err.header_val)
+    }
+    r
+}
+
+fn is_safe_asset_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 { return false }
+    let b0 = name.byte(0)
+    let first_ok = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || (b0 >= '0' && b0 <= '9')
+        || b0 == '_' || b0 == '@' || b0 == '-'
+    if !first_ok { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '@' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+fn resolve_asset_rel(path: str) -> Option<str> {
+    if path == "/" { return .Some("site/index.html") }
+    if path == "/app" || path.starts_with("/app/") { return .Some("web/index.html") }
+    if path == "/self-host.txt" { return .Some("self-host.txt") }
+    if path == "/favicon.svg" { return .Some("favicon.svg") }
+    if path.starts_with("/assets/") {
+        let fname = path[8..path.len()].clone()
+        if is_safe_asset_name(fname) {
+            return .Some("assets/$fname")
+        }
+    }
+    .None
+}
+
+fn asset_content_type(rel: str) -> str {
+    if rel.ends_with(".html") { return "text/html; charset=utf-8" }
+    if rel.ends_with(".js") { return "application/javascript; charset=utf-8" }
+    if rel.ends_with(".css") { return "text/css; charset=utf-8" }
+    if rel.ends_with(".svg") { return "image/svg+xml" }
+    if rel.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    if rel.ends_with(".json") { return "application/json; charset=utf-8" }
+    "application/octet-stream"
+}
+
+fn try_serve_asset(rel: str) -> Option<http.Response> needs { std.sys.Fs } {
+    let candidates: Vec<str> = ["dist/$rel", "../dist/$rel"]
+    for i in 0..candidates.len() {
+        let read_res = try std.sys.Fs.read_regular_bounded_nofollow(candidates[i], MAX_ASSET_BYTES)
+        if read_res is .Ok(buf) {
+            let ct = asset_content_type(rel)
+            let cc = if rel.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" }
+            return .Some(
+                http.Response.bytes(200, std.bytes.Bytes.into_vec(move buf))
+                    .with_content_type(ct)
+                    .with_header("Cache-Control", cc),
+            )
+        }
+    }
+    .None
+}
+
+priv fn apply_security_headers(move r: http.Response, is_asset: bool, https: bool) -> http.Response {
+    let use_html = is_asset && r.status < 400u16
+    let has_cc = r.header("Cache-Control") is .Some(_)
+    let r2 = r
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+        .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        .with_header("Content-Security-Policy", if use_html { HTML_CSP } else { ARTIFACT_CSP })
+    let r3 = if use_html {
+        r2.with_header("Cross-Origin-Opener-Policy", "same-origin")
+    } else {
+        r2
+    }
+    let r4 = if https {
+        r3.with_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    } else {
+        r3
+    }
+    if !use_html && !has_cc {
+        return r4.with_header("Cache-Control", "private, no-store")
+    }
+    r4
+}
+
+fn match_format_mount(path: str) -> Option<(Format, str)> {
+    let fmts = all_formats()
+    for i in 0..fmts.len() {
+        let f = fmts[i]
+        let m = format_mount(f)
+        if path == m {
+            return .Some((f, "/"))
+        }
+        let mp = "$m/"
+        if path.starts_with(mp) {
+            return .Some((f, path[m.len()..path.len()].clone()))
+        }
+    }
+    .None
+}
+
+pub fn dispatch_inner(mut store: Store, req: ReqCtx) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    if req.origin_hdr is .Some(oh) {
+        if oh != req.origin {
+            fail http_err(403, "Origin not allowed")
+        }
+    }
+    if req.method == .Get || req.method == .Head {
+        if req.path == "/healthz" {
+            return json_response(200, "{\"ok\":true}")
+        }
+        if resolve_asset_rel(req.path) is .Some(rel) {
+            if try_serve_asset(rel) is .Some(resp) {
+                return resp
+            }
+        }
+    }
+    if req.path.starts_with("/api/") {
+        if req.body.len() > MAX_API_BODY {
+            fail http_err(413, "Request payload exceeds limit")
+        }
+        return handle_console_api(mut store, req)?
+    }
+    if req.path == "/mcp" {
+        if req.body.len() > MAX_MCP_BODY {
+            fail http_err(413, "Request payload exceeds maximum allowed size")
+        }
+        let cred = extract_credentials(req.auth_hdr, .None, .None)?
+        let actor = access_identify(store, req.owner_key, cred, false)?
+        return handle_mcp(mut store, actor, req)?
+    }
+    let .Some((fmt, sub_path)) = match_format_mount(req.path) else {
+        fail http_err(404, "Route not found")
+    }
+    let cred = extract_credentials(req.auth_hdr, req.nuget_key, .Some(fmt))?
+    let ident_res = try access_identify(store, req.owner_key, cred, true)
+    let user: Identity = match ident_res {
+        .Ok(u) => u,
+        .Err(err) => {
+            if err.status == 401 {
+                if fmt == .Oci {
+                    return http.Response.text(401, "{\"errors\":[{\"code\":\"UNAUTHORIZED\",\"message\":\"Authentication required\"}]}")
+                        .with_content_type("application/json; charset=utf-8")
+                        .with_header("WWW-Authenticate", "Basic realm=\"Flarehouse\"")
+                        .with_header("Docker-Distribution-API-Version", "registry/2.0")
+                }
+                if fmt == .Go || fmt == .Maven || fmt == .Nuget || fmt == .Pypi {
+                    fail http_err_hdr(401, "Credentials required", "WWW-Authenticate", "Basic realm=\"Flarehouse\"")
+                }
+            }
+            fail err
+        }
+    }
+    let base = "${req.origin}${format_mount(fmt)}"
+    match fmt {
+        .Generic => handle_generic(mut store, user, req, sub_path)?,
+        .Npm => handle_npm(mut store, user, req, base, sub_path)?,
+        .Cargo => handle_cargo(mut store, user, req, base, sub_path)?,
+        .Go => handle_go(mut store, user, req, sub_path)?,
+        .Maven => handle_maven(mut store, user, req, sub_path)?,
+        .Pypi => handle_pypi(mut store, user, req, base, sub_path)?,
+        .Nuget => handle_nuget(mut store, user, req, base, sub_path)?,
+        .Oci => handle_oci(mut store, user, req, sub_path)?,
+    }
+}
+
+pub fn dispatch_http(mut store: Store, req: ReqCtx) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let is_asset = resolve_asset_rel(req.path) is .Some(_)
+    let https = req.origin.starts_with("https://")
+    let resp = dispatch_inner(mut store, req) catch {
+        err => error_response(err)
+    }
+    apply_security_headers(move resp, is_asset, https)
+}
+
+fn slice_to_str(bs: [u8], off: u64, len: u64) -> str {
+    if len == 0 { return "" }
+    std.text.from_utf8_slice(bs[off..(off + len)]) catch { std.Malformed { .. } => "" }
+}
+
+fn slice_to_vec(bs: [u8], off: u64, len: u64) -> Vec<u8> {
+    if len == 0 { return [] }
+    let b = std.bytes.Bytes.with_capacity(len)
+    b.push_bytes(bs[off..(off + len)])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn head_header_str(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let span: Option<std.bytes.Span> = try { .Some(http.header(rx, head, name)?) } catch { NotFound { .. } => .None }
+    match span {
+        .Some(sp) => .Some(slice_to_str(rx, sp.off.to_u64(), sp.len.to_u64())),
+        .None => .None,
+    }
+}
+
+fn open_mutex_store(db_path: str, owner_key: str) -> std.sync.Mutex<Store> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let s = store_open_with_owner(db_path, owner_key)?
+    std.sync.Mutex.new(move s)
+}
+
+fn close_mutex_store(move m: std.sync.Mutex<Store>) needs { std.sys.Fs } {
+    let s = std.sync.Mutex.into_inner(move m)
+    store_close(move s)
+}
+
+pub layer FlarehouseConnHandler(db_path: str, origin: str, expected_host: str, owner_key: str): http.ConnHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let store_mu: std.sync.Mutex<Store> = open_mutex_store(db_path, owner_key)?
+    defer close_mutex_store(move store_mu)
+
+    fn check_head(head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        let host_ok = match head_header_str(rx, head, "host") {
+            .Some(hv) => hv == expected_host,
+            .None => false,
+        }
+        if !host_ok {
+            let r = apply_security_headers(error_response(http_err(403, "Invalid host")), false, origin.starts_with("https://"))
+            http.write_response(mut tx, move r, date, true, .Full)
+            return false
+        }
+        if head_header_str(rx, head, "origin") is .Some(oh) {
+            if oh != origin {
+                let r = apply_security_headers(error_response(http_err(403, "Origin not allowed")), false, origin.starts_with("https://"))
+                http.write_response(mut tx, move r, date, true, .Full)
+                return false
+            }
+        }
+        let path = slice_to_str(rx, head.target.off.to_u64(), head.path_len.to_u64())
+        let limit: u64 = if path == "/mcp" {
+            MAX_MCP_BODY
+        } else if path.starts_with("/api/") {
+            MAX_API_BODY
+        } else {
+            MAX_UPLOAD_BODY
+        }
+        if head.content_length > limit {
+            let r = apply_security_headers(error_response(http_err(413, "Request payload exceeds limit")), false, origin.starts_with("https://"))
+            http.write_response(mut tx, move r, date, true, .Full)
+            return false
+        }
+        true
+    }
+
+    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let body_mode: http.BodyMode = if req.head.method == .Head { .HeadOnly } else { .Full }
+        if !is_valid_owner_key(owner_key) {
+            let r = apply_security_headers(error_response(http_err(503, "Configure a strong FLAREHOUSE_OWNER_TOKEN before using Flarehouse")), false, origin.starts_with("https://"))
+            http.write_response(mut tx, move r, date, close, body_mode)
+            return
+        }
+        let host_hdr = http.request_header(req, rx, "host")
+        let host_ok = match host_hdr {
+            .Some(hv) => hv == expected_host,
+            .None => false,
+        }
+        if !host_ok {
+            let r = apply_security_headers(error_response(http_err(403, "Invalid host")), false, origin.starts_with("https://"))
+            http.write_response(mut tx, move r, date, close, body_mode)
+            return
+        }
+
+        let target_off = req.head.target.off.to_u64()
+        let target_len = req.head.target.len.to_u64()
+        let path_len = req.head.path_len.to_u64()
+        let path = slice_to_str(rx, target_off, path_len)
+        let query = if target_len > path_len + 1 {
+            slice_to_str(rx, target_off + path_len + 1, target_len - path_len - 1)
+        } else {
+            ""
+        }
+        let body = slice_to_vec(rx, req.body.off.to_u64(), req.body.len.to_u64())
+
+        let is_read = req.head.method == .Get || req.head.method == .Head
+        let is_api = path.starts_with("/api/")
+        let ctx = ReqCtx {
+            method: req.head.method,
+            path,
+            query,
+            origin: origin.clone(),
+            owner_key: owner_key.clone(),
+            body: move body,
+            auth_hdr: http.request_header(req, rx, "authorization"),
+            nuget_key: if path.starts_with("/nuget") { http.request_header(req, rx, "x-nuget-apikey") } else { .None },
+            origin_hdr: http.request_header(req, rx, "origin"),
+            client_hdr: if is_api && !is_read { http.request_header(req, rx, "x-flarehouse-client") } else { .None },
+            cookie_hdr: if is_api { http.request_header(req, rx, "cookie") } else { .None },
+            content_type: if !is_read { http.request_header(req, rx, "content-type") } else { .None },
+            accept_hdr: if is_read && (path.starts_with("/npm") || path.starts_with("/pypi")) { http.request_header(req, rx, "accept") } else { .None },
+            if_none_match: if is_read { http.request_header(req, rx, "if-none-match") } else { .None },
+            range_hdr: if is_read { http.request_header(req, rx, "range") } else { .None },
+            if_range: if is_read { http.request_header(req, rx, "if-range") } else { .None },
+            content_range: if !is_read && path.starts_with("/v2/") { http.request_header(req, rx, "content-range") } else { .None },
+        }
+        let resp = store_mu.with { mut s => dispatch_http(mut s, ctx) }
+        http.write_response(mut tx, move resp, date, close, body_mode)
+    }
+}

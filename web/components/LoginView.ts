@@ -119,7 +119,7 @@ export const LoginView = Html.component({
               form.root(h.form.class('login-form').attr('novalidate', '')).children(
                 Field(h, {
                   key: 'token-field',
-                  props: { invalid: model.validationError !== null, disabled: busy, described: true },
+                  props: { invalid: errorMessage !== null, disabled: busy, described: true },
                   view: (field) =>
                     field.root(h.div.class('field')).children(
                       field.label(h.label.class('field-label')).children('Owner secret or access token'),
@@ -127,9 +127,10 @@ export const LoginView = Html.component({
                         Input(h, {
                           element: field.control(h.input.class('input input-has-right mono')).attrs({
                             type: model.reveal ? 'text' : 'password',
-                            autocomplete: 'current-password',
+                            autocomplete: 'off',
                             spellcheck: 'false',
                             placeholder: 'Paste your token…',
+                            'aria-errormessage': errorMessage !== null ? 'login-error' : undefined,
                             autofocus: '',
                           }),
                           props: { value: Redacted.value(model.token), disabled: busy },
@@ -155,6 +156,7 @@ export const LoginView = Html.component({
                 }),
                 errorMessage !== null
                   ? h.div
+                      .attr('id', 'login-error')
                       .class('alert alert-danger')
                       .attr('role', 'alert')
                       .children(

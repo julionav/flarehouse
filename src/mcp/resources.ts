@@ -137,11 +137,16 @@ export async function readResource(
 
       const result = await runReadFile({ format, name, version, file }, registryFor)
       const structured = result.structuredContent as { contentType?: string; text?: string } | undefined
+      const rawType = structured?.contentType?.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+      const safeMimeType =
+        rawType === 'application/json' || rawType.endsWith('+json')
+          ? 'application/json'
+          : 'text/plain; charset=utf-8'
       return {
         contents: [
           {
             uri,
-            mimeType: structured?.contentType ?? 'text/plain; charset=utf-8',
+            mimeType: safeMimeType,
             text: structured?.text ?? '',
           },
         ],

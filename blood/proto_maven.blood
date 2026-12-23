@@ -1,0 +1,186 @@
+namespace flarehouse
+
+fn maven_content_type(filename: str) -> str {
+    let low = ascii_lower(filename)
+    if low.ends_with(".pom") || low.ends_with(".xml") { return "application/xml; charset=utf-8" }
+    if low.ends_with(".jar") || low.ends_with(".war") || low.ends_with(".ear") || low.ends_with(".aar") { return "application/java-archive" }
+    if low.ends_with(".module") { return "application/vnd.org.gradle.module+json" }
+    if low.ends_with(".asc") { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+fn maven_strip_checksum(filename: str) -> (str, str) {
+    if filename.ends_with(".sha256") { return (filename[0..(filename.len() - 7)].clone(), "sha256") }
+    if filename.ends_with(".sha512") { return (filename[0..(filename.len() - 7)].clone(), "sha512") }
+    if filename.ends_with(".sha1") { return (filename[0..(filename.len() - 5)].clone(), "sha1") }
+    if filename.ends_with(".md5") { return (filename[0..(filename.len() - 4)].clone(), "md5") }
+    (filename.clone(), "")
+}
+
+fn maven_render_metadata(group_id: str, artifact_id: str, pkg: PackageInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <groupId>")
+    xml.escape_text(mut out, group_id)
+    out.push_str("</groupId>\n  <artifactId>")
+    xml.escape_text(mut out, artifact_id)
+    out.push_str("</artifactId>\n  <versioning>\n")
+    let active: Vec<str> = []
+    for i in 0..pkg.releases.len() {
+        if !pkg.releases[i].yanked { active.push(pkg.releases[i].version.clone()) }
+    }
+    if active.len() > 0 {
+        let latest = active[active.len() - 1]
+        out.push_str("    <latest>")
+        xml.escape_text(mut out, latest)
+        out.push_str("</latest>\n    <release>")
+        xml.escape_text(mut out, latest)
+        out.push_str("</release>\n")
+    }
+    out.push_str("    <versions>\n")
+    for i in 0..active.len() {
+        out.push_str("      <version>")
+        xml.escape_text(mut out, active[i])
+        out.push_str("</version>\n")
+    }
+    out.push_str("    </versions>\n    <lastUpdated>20250101000000</lastUpdated>\n  </versioning>\n</metadata>\n")
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+fn respond_with_etag(req: ReqCtx, body: str, ct: str) -> http.Response {
+    let bytes = std.bytes.of_str(body)
+    let etag = "\"${sha256_hex(bytes)}\""
+    if etag_matches(req.if_none_match, etag) {
+        return http.Response.empty(304)
+            .with_header("ETag", etag)
+            .with_header("Cache-Control", "private, no-cache")
+    }
+    http.Response.bytes(200, move bytes)
+        .with_content_type(ct)
+        .with_header("ETag", etag)
+        .with_header("Cache-Control", "private, no-cache")
+}
+
+pub fn handle_maven(mut store: Store, user: Identity, req: ReqCtx, sub_path: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    let trimmed = if sub_path.starts_with("/") { sub_path[1..sub_path.len()].clone() } else { sub_path.clone() }
+    let raw_parts = trimmed.split("/")
+    if raw_parts.len() < 3 { fail http_err(404, "Invalid Maven path") }
+    let parts: Vec<str> = []
+    for i in 0..raw_parts.len() {
+        let dec = url_decode(raw_parts[i])?
+        if dec.contains("/") || dec.contains(":") { fail http_err(400, "Invalid Maven path segment") }
+        parts.push(dec)
+    }
+    let last = parts[parts.len() - 1].clone()
+    let (base_file, checksum) = maven_strip_checksum(last)
+    let is_read = req.method == .Get || req.method == .Head
+
+    if base_file == "maven-metadata.xml" {
+        if parts.len() < 3 { fail http_err(404, "Invalid Maven metadata path") }
+        let artifact_id = parts[parts.len() - 2].clone()
+        let group_parts: Vec<str> = []
+        for i in 0..(parts.len() - 2) { group_parts.push(parts[i].clone()) }
+        let group_id = std.text.join(group_parts, ".")
+        let pkg_name = "$group_id:$artifact_id"
+        if is_read {
+            reg_require(user, .Maven, "read", pkg_name)?
+            if checksum.len() == 0 {
+                let ck = "maven:meta:$pkg_name"
+                if store.renders.contains(ck) {
+                    return respond_cached(mut store, req, ck, "application/xml; charset=utf-8", "")
+                }
+                let .Some(pkg) = reg_get(store, user, .Maven, pkg_name)? else {
+                    fail http_err(404, "Artifact metadata not found")
+                }
+                let xml_str = maven_render_metadata(group_id, artifact_id, pkg)
+                return respond_cached(mut store, req, ck, "application/xml; charset=utf-8", xml_str)
+            }
+            let .Some(pkg) = reg_get(store, user, .Maven, pkg_name)? else {
+                fail http_err(404, "Artifact metadata not found")
+            }
+            let xml_str = maven_render_metadata(group_id, artifact_id, pkg)
+            let xbytes = std.bytes.of_str(xml_str)
+            let digest = if checksum == "md5" { md5_hex(xbytes) }
+                else if checksum == "sha1" { sha1_hex(xbytes) }
+                else if checksum == "sha256" { sha256_hex(xbytes) }
+                else { sha512_hex(xbytes) }
+            return respond_with_etag(req, digest, "text/plain; charset=utf-8")
+        }
+        if req.method == .Put {
+            reg_require(user, .Maven, "publish", pkg_name)?
+            return http.Response.empty(200)
+        }
+        fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD, PUT")
+    }
+
+    if parts.len() < 4 { fail http_err(404, "Invalid Maven artifact path") }
+    let version = parts[parts.len() - 2].clone()
+    let artifact_id = parts[parts.len() - 3].clone()
+    let group_parts: Vec<str> = []
+    for i in 0..(parts.len() - 3) { group_parts.push(parts[i].clone()) }
+    let group_id = std.text.join(group_parts, ".")
+    let pkg_name = "$group_id:$artifact_id"
+
+    if is_read {
+        return reg_download(mut store, user, .Maven, pkg_name, version, last, req.if_none_match, req.range_hdr, req.if_range, req.method == .Head)?
+    }
+    if req.method != .Put {
+        fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD, PUT")
+    }
+    reg_require(user, .Maven, "publish", pkg_name)?
+    if checksum.len() > 0 {
+        return http.Response.empty(200)
+    }
+    if req.body.len() == 0 { fail http_err(400, "Empty artifact upload") }
+
+    let low = ascii_lower(base_file)
+    if low.ends_with(".jar") || low.ends_with(".zip") || low.ends_with(".war") || low.ends_with(".aar") {
+        let zopts = zip.Options {
+            max_entries: 10_000,
+            max_archive_bytes: 64 * 1024 * 1024,
+            max_entry_bytes: 64 * 1024 * 1024,
+            max_inflated_bytes: 256 * 1024 * 1024,
+            max_inflate_bytes: 4 * 1024 * 1024,
+        }
+        let arch = zip.Archive.from_bytes_with(req.body, zopts) catch { _ => { fail http_err(400, "Invalid JAR archive") } }
+        validate_zip_archive_entries(arch.entries(), 10_000, 256 * 1024 * 1024)?
+    } else if low.ends_with(".pom") {
+        if req.body.len() > 512 * 1024 { fail http_err(400, "POM exceeds size limit") }
+        let pom_str = std.text.from_utf8_slice(req.body) catch { std.Malformed { .. } => { fail http_err(400, "Invalid UTF-8 in POM") } }
+        let pom_low = ascii_lower(pom_str)
+        if pom_low.contains("<!doctype") || pom_low.contains("<!entity") {
+            fail http_err(400, "XML DTD and entity declarations are forbidden")
+        }
+    }
+    let meta = std.bytes.Bytes.with_capacity(128)
+    meta.push_str("{\"groupId\":")
+    json_push_str(mut meta, group_id)
+    meta.push_str(",\"artifactId\":")
+    json_push_str(mut meta, artifact_id)
+    meta.push_str(",\"version\":")
+    json_push_str(mut meta, version)
+    meta.push_byte('}')
+    let meta_str = meta.to_str() catch { std.Malformed { .. } => "{}" }
+
+    let md5_s = md5_hex(req.body)
+    let sha1_s = sha1_hex(req.body)
+    let sha256_s = sha256_hex(req.body)
+    let sha512_s = sha512_hex(req.body)
+    let files: Vec<PublishFile> = [
+        PublishFile { name: base_file.clone(), data: req.body.clone(), content_type: maven_content_type(base_file) },
+        PublishFile { name: "$base_file.md5", data: std.bytes.of_str(md5_s), content_type: "text/plain; charset=utf-8" },
+        PublishFile { name: "$base_file.sha1", data: std.bytes.of_str(sha1_s), content_type: "text/plain; charset=utf-8" },
+        PublishFile { name: "$base_file.sha256", data: std.bytes.of_str(sha256_s), content_type: "text/plain; charset=utf-8" },
+        PublishFile { name: "$base_file.sha512", data: std.bytes.of_str(sha512_s), content_type: "text/plain; charset=utf-8" },
+    ]
+    let input = PublishInput {
+        name: pkg_name,
+        version,
+        metadata_json: meta_str,
+        files: move files,
+        append: true,
+        retag_existing: false,
+        tags: [],
+    }
+    let _ = reg_publish(mut store, user, .Maven, move input)?
+    http.Response.empty(201)
+}

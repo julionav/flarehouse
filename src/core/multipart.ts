@@ -19,31 +19,63 @@ function decode(bytes: Uint8Array) {
 // Keep the possible prefix of the next delimiter across chunk boundaries.
 // A delimiter inside binary content only counts with a valid two-byte suffix.
 class MultipartReader {
-  private pending: Uint8Array = new Uint8Array()
+  private buf: Uint8Array = new Uint8Array(0)
+  private head = 0
+  private tail = 0
   private done = false
   constructor(private input: AsyncIterator<Uint8Array>) {}
 
+  private available() {
+    return this.tail - this.head
+  }
+
+  private append(chunk: Uint8Array) {
+    if (chunk.length === 0) return
+    const live = this.available()
+    if (live === 0 && chunk.length >= this.buf.length) {
+      this.buf = chunk
+      this.head = 0
+      this.tail = chunk.length
+      return
+    }
+    if (this.tail + chunk.length > this.buf.length) {
+      if (live + chunk.length <= this.buf.length) {
+        this.buf.copyWithin(0, this.head, this.tail)
+        this.head = 0
+        this.tail = live
+      } else {
+        const nextCap = Math.max(live + chunk.length, Math.max(256, this.buf.length * 2))
+        const grown = new Uint8Array(nextCap)
+        if (live > 0) grown.set(this.buf.subarray(this.head, this.tail), 0)
+        this.buf = grown
+        this.head = 0
+        this.tail = live
+      }
+    }
+    this.buf.set(chunk, this.tail)
+    this.tail += chunk.length
+  }
+
   private async fill(min: number) {
-    while (this.pending.length < min && !this.done) {
+    while (this.available() < min && !this.done) {
       const part = await this.input.next()
       if (part.done) {
         this.done = true
         break
       }
-      if (!this.pending.length) this.pending = part.value
-      else {
-        const joined = new Uint8Array(this.pending.length + part.value.length)
-        joined.set(this.pending)
-        joined.set(part.value, this.pending.length)
-        this.pending = joined
-      }
+      this.append(part.value)
     }
   }
+
   async take(n: number) {
     await this.fill(n)
-    if (this.pending.length < n) throw bad()
-    const data = this.pending.subarray(0, n)
-    this.pending = this.pending.subarray(n)
+    if (this.available() < n) throw bad()
+    const data = this.buf.slice(this.head, this.head + n)
+    this.head += n
+    if (this.head === this.tail) {
+      this.head = 0
+      this.tail = 0
+    }
     return decode(data)
   }
 
@@ -51,7 +83,7 @@ class MultipartReader {
     const lookahead = marker.length + (checkSuffix ? 2 : 0)
     while (true) {
       await this.fill(lookahead)
-      const data = this.pending
+      const data = this.buf.subarray(this.head, this.tail)
       if (data.length < lookahead) throw bad()
       let i = data.indexOf(marker[0])
       while (i >= 0 && i + lookahead <= data.length) {
@@ -62,21 +94,32 @@ class MultipartReader {
             (data[end] === 45 && data[end + 1] === 45)) &&
           marker.every((b, j) => data[i + j] === b)
         ) {
-          this.pending = data.subarray(end)
-          if (i) yield data.subarray(0, i)
+          const out = i ? data.slice(0, i) : null
+          this.head += end
+          if (this.head === this.tail) {
+            this.head = 0
+            this.tail = 0
+          }
+          if (out) yield out
           return
         }
         i = data.indexOf(marker[0], i + 1)
       }
       const offset = i < 0 ? data.length : i
-      this.pending = data.subarray(offset)
-      yield data.subarray(0, offset)
+      const out = offset > 0 ? data.slice(0, offset) : null
+      this.head += offset
+      if (this.head === this.tail) {
+        this.head = 0
+        this.tail = 0
+      }
+      if (out) yield out
     }
   }
 
   async finish() {
     await this.fill(3)
-    if (!this.done || (this.pending.length && decode(this.pending) !== crlf)) throw bad()
+    const live = this.buf.subarray(this.head, this.tail)
+    if (!this.done || (live.length && decode(live) !== crlf)) throw bad()
   }
 }
 
@@ -98,7 +141,11 @@ async function limitedText(source: Source, limit: number) {
 }
 
 function disposition(headers: string) {
-  const fields = headers.split(crlf).filter((line) => /^content-disposition:/i.test(line))
+  const lines = headers.split(crlf)
+  for (const line of lines) {
+    if (line.includes('\r') || line.includes('\n')) throw bad()
+  }
+  const fields = lines.filter((line) => /^content-disposition:/i.test(line))
   if (fields.length !== 1) throw bad()
   const [kind, ...params] = fields[0].split(';')
   if (!/^content-disposition:\s*form-data\s*$/i.test(kind)) throw bad()

@@ -1,0 +1,614 @@
+namespace flarehouse
+
+const OCI_IMG_MT: str = "application/vnd.oci.image.manifest.v1+json"
+const DOCKER_IMG_MT: str = "application/vnd.docker.distribution.manifest.v2+json"
+const OCI_IDX_MT: str = "application/vnd.oci.image.index.v1+json"
+const DOCKER_IDX_MT: str = "application/vnd.docker.distribution.manifest.list.v2+json"
+const OCI_MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024
+const OCI_MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024
+const OCI_UPLOAD_TTL_MS: i64 = 3_600_000
+
+@derive(std.Eq, std.Show, std.Json)
+struct OciUploadMeta {
+    owner: str,
+    name: str,
+    created_ms: i64,
+    size: u64,
+}
+
+struct OciRef {
+    digest: str,
+    size: u64,
+}
+
+fn oci_resp(move r: http.Response) -> http.Response {
+    r.with_header("Docker-Distribution-API-Version", "registry/2.0")
+}
+
+fn oci_error(status: u16, code: str, msg: str) -> http.Response {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"errors\":[{\"code\":")
+    json_push_str(mut out, code)
+    out.push_str(",\"message\":")
+    json_push_str(mut out, msg)
+    out.push_str("}]}")
+    let body = out.to_str() catch { std.Malformed { .. } => "{\"errors\":[]}" }
+    oci_resp(json_response(status, move body))
+}
+
+fn is_sha256_digest(s: str) -> bool {
+    if s.len() != 71 || !s.starts_with("sha256:") { return false }
+    for i in 7..71 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+fn oci_normalize_media_type(raw: str) -> str {
+    let semi: Option<u64> = try { .Some(raw.find(";")?) } catch { NotFound { .. } => .None }
+    let base = match semi {
+        .Some(idx) => raw[0..idx].trim(),
+        .None => raw.trim(),
+    }
+    ascii_lower(base)
+}
+
+fn is_oci_image_mt(mt: str) -> bool {
+    mt == OCI_IMG_MT || mt == DOCKER_IMG_MT
+}
+
+fn is_oci_index_mt(mt: str) -> bool {
+    mt == OCI_IDX_MT || mt == DOCKER_IDX_MT
+}
+
+fn oci_parse_descriptor(dc: std.json.Cursor) -> OciRef fails { HttpErr } {
+    let k = dc.kind() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid manifest descriptor") } }
+    if k != .Object { fail http_err(400, "Invalid manifest descriptor") }
+    let iter = dc
+    let digest = ""
+    let has_digest = false
+    let size: u64 = 0
+    let has_size = false
+    let has_mt = false
+    while true {
+        let fld = iter.next_field() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid manifest descriptor") } }
+        let .Some(f) = fld else { break }
+        let fk = f.key_str() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid manifest descriptor") } }
+        let fk_low = ascii_lower(fk)
+        if is_reserved_segment(fk) || fk_low == "urls" {
+            fail http_err(400, "Forbidden descriptor property")
+        }
+        if fk == "digest" {
+            digest = f.value.as_str() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid descriptor digest") } }
+            if !is_sha256_digest(digest) { fail http_err(400, "Invalid descriptor digest") }
+            has_digest = true
+        } else if fk == "size" {
+            size = f.value.as_u64() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid descriptor size") } }
+            has_size = true
+        } else if fk == "mediaType" {
+            let mt = f.value.as_str() catch { std.json.Bad { .. } => { fail http_err(400, "Invalid descriptor mediaType") } }
+            let _ = validate_content_type(mt)?
+            has_mt = true
+        } else if fk != "annotations" && fk != "artifactType" && fk != "data" && fk != "platform" {
+            fail http_err(400, "Unexpected descriptor property")
+        }
+    }
+    if !has_digest || !has_size || !has_mt {
+        fail http_err(400, "Incomplete manifest descriptor")
+    }
+    OciRef { digest, size }
+}
+
+fn oci_check_content_range(cr: str, expected_start: u64, chunk_len: u64) fails { HttpErr } {
+    let dash: Option<u64> = try { .Some(cr.find("-")?) } catch { NotFound { .. } => .None }
+    let .Some(d) = dash else { fail http_err(400, "Invalid Content-Range") }
+    let start = std.num.parse_u64(cr[0..d].clone()) catch { _ => { fail http_err(400, "Invalid Content-Range") } }
+    let end = std.num.parse_u64(cr[(d + 1)..cr.len()].clone()) catch { _ => { fail http_err(400, "Invalid Content-Range") } }
+    if start != expected_start {
+        fail http_err(416, "Upload offset mismatch")
+    }
+    if end < start || (end - start + 1) != chunk_len {
+        fail http_err(400, "Content-Range length mismatch")
+    }
+    if end >= OCI_MAX_UPLOAD_BYTES {
+        fail http_err(413, "Upload exceeds maximum allowed size")
+    }
+}
+
+fn oci_verify_repo_refs(pkg: Option<PackageInfo>, refs: Vec<OciRef>, expected_file: str) -> Option<http.Response> {
+    if refs.len() == 0 { return .None }
+    let .Some(p) = pkg else {
+        return .Some(oci_error(400, "MANIFEST_BLOB_UNKNOWN", "Referenced artifact not found"))
+    }
+    for i in 0..refs.len() {
+        let r = refs[i]
+        let found = false
+        let valid = false
+        for j in 0..p.releases.len() {
+            if p.releases[j].version == r.digest {
+                for k in 0..p.releases[j].files.len() {
+                    let f = p.releases[j].files[k]
+                    if f.name == expected_file {
+                        found = true
+                        if f.size == r.size && "sha256:${f.sha256}" == r.digest {
+                            valid = true
+                        }
+                        break
+                    }
+                }
+                break
+            }
+        }
+        if !found { return .Some(oci_error(400, "MANIFEST_BLOB_UNKNOWN", "Referenced artifact not found")) }
+        if !valid { return .Some(oci_error(400, "MANIFEST_INVALID", "Referenced artifact size or digest mismatch")) }
+    }
+    .None
+}
+
+pub fn handle_oci(mut store: Store, user: Identity, req: ReqCtx, sub_path: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HttpErr } {
+    let is_read = req.method == .Get || req.method == .Head
+    let trimmed = if sub_path.starts_with("/") { sub_path[1..sub_path.len()].clone() } else { sub_path.clone() }
+    let clean = if trimmed.ends_with("/") && trimmed.len() > 1 { trimmed[0..(trimmed.len() - 1)].clone() } else { trimmed }
+
+    // Base /v2/
+    if clean.len() == 0 || clean == "/" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        return oci_resp(json_response(200, "{}"))
+    }
+
+    // Catalog /v2/_catalog
+    if clean == "_catalog" {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let pkgs = reg_list(store, user, .Oci)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"repositories\":[")
+        for i in 0..pkgs.len() {
+            if i > 0 { out.push_byte(',') }
+            json_push_str(mut out, pkgs[i].name)
+        }
+        out.push_str("]}")
+        let body = out.to_str() catch { std.Malformed { .. } => "{\"repositories\":[]}" }
+        return oci_resp(json_response(200, move body))
+    }
+
+    // /v2/<name>/tags/list
+    if clean.ends_with("/tags/list") {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let name = clean[0..(clean.len() - 10)].clone()
+        reg_require(user, .Oci, "read", name)?
+        let .Some(pkg) = reg_get(store, user, .Oci, name)? else {
+            return oci_error(404, "NAME_UNKNOWN", "Repository name not known to registry")
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"name\":")
+        json_push_str(mut out, name)
+        out.push_str(",\"tags\":[")
+        for i in 0..pkg.tags.len() {
+            if i > 0 { out.push_byte(',') }
+            json_push_str(mut out, pkg.tags[i].tag)
+        }
+        out.push_str("]}")
+        let body = out.to_str() catch { std.Malformed { .. } => "{}" }
+        return oci_resp(json_response(200, move body))
+    }
+
+    // /v2/<name>/blobs/uploads (POST monolithic or start session)
+    if clean.ends_with("/blobs/uploads") {
+        let name = clean[0..(clean.len() - 14)].clone()
+        if req.method != .Post { fail http_err_hdr(405, "Method not allowed", "Allow", "POST") }
+        reg_require(user, .Oci, "publish", name)?
+        let digest_opt = parse_query_param(req.query, "digest")
+        if digest_opt is .Some(digest) {
+            if !is_sha256_digest(digest) { return oci_error(400, "DIGEST_INVALID", "Invalid digest") }
+            let actual = "sha256:${sha256_hex(req.body)}"
+            if actual != digest { return oci_error(400, "DIGEST_INVALID", "Digest mismatch") }
+            let input = PublishInput {
+                name: name.clone(),
+                version: digest.clone(),
+                metadata_json: "{\"kind\":\"blob\"}",
+                files: [PublishFile { name: "blob", data: req.body.clone(), content_type: "application/octet-stream" }],
+                append: false,
+                retag_existing: false,
+                tags: [],
+            }
+            let _ = reg_publish(mut store, user, .Oci, move input)?
+            return oci_resp(http.Response.empty(201))
+                .with_header("Location", "/v2/$name/blobs/$digest")
+                .with_header("Docker-Content-Digest", digest)
+        }
+        // Start actor + repo scoped chunked upload session
+        let uid = random_hex_id()?
+        let ukey = "uploads/oci/${user.id}/$name/$uid"
+        let mkey = "uploads/oci-meta/${user.id}/$name/$uid"
+        let meta = OciUploadMeta { owner: user.id.clone(), name: name.clone(), created_ms: now_ms(), size: 0 }
+        let empty: Vec<u8> = []
+        let ok1 = store_put_str(mut store, mkey, std.json.encode(meta), .None)?
+        let ok2 = store_put(mut store, ukey, move empty, .None)?
+        if !ok1 || !ok2 { fail http_err(409, "Retry upload session") }
+        return oci_resp(http.Response.empty(202))
+            .with_header("Location", "/v2/$name/blobs/uploads/$uid")
+            .with_header("Docker-Upload-UUID", uid)
+            .with_header("Range", "0-0")
+    }
+
+    // /v2/<name>/blobs/uploads/<uuid>
+    let up_pos: Option<u64> = try { .Some(clean.find("/blobs/uploads/")?) } catch { NotFound { .. } => .None }
+    if up_pos is .Some(idx) {
+        let name = clean[0..idx].clone()
+        let uid = clean[(idx + 15)..clean.len()].clone()
+        if !is_hex32(uid) {
+            return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found")
+        }
+        let ukey = "uploads/oci/${user.id}/$name/$uid"
+        let mkey = "uploads/oci-meta/${user.id}/$name/$uid"
+        if req.method == .Get {
+            reg_require(user, .Oci, "publish", name)?
+            let .Some(mobj) = store_get(mut store, mkey)? else {
+                return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found")
+            }
+            let meta = std.json.decode_bytes<OciUploadMeta>(mobj.data) catch {
+                std.json.Bad { .. } => { return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found") }
+            }
+            if meta.owner != user.id || meta.name != name || (now_ms() - meta.created_ms) > OCI_UPLOAD_TTL_MS {
+                let _ = try store_delete(mut store, mkey)
+                let _ = try store_delete(mut store, ukey)
+                return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found")
+            }
+            let end_byte = if meta.size > 0 { meta.size - 1 } else { 0 }
+            return oci_resp(http.Response.empty(204))
+                .with_header("Location", "/v2/$name/blobs/uploads/$uid")
+                .with_header("Docker-Upload-UUID", uid)
+                .with_header("Range", "0-$end_byte")
+        }
+        if req.method == .Patch {
+            reg_require(user, .Oci, "publish", name)?
+            let .Some(mobj) = store_get(mut store, mkey)? else {
+                return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found")
+            }
+            let meta = std.json.decode_bytes<OciUploadMeta>(mobj.data) catch {
+                std.json.Bad { .. } => { return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found") }
+            }
+            if meta.owner != user.id || meta.name != name || (now_ms() - meta.created_ms) > OCI_UPLOAD_TTL_MS {
+                let _ = try store_delete(mut store, mkey)
+                let _ = try store_delete(mut store, ukey)
+                return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found")
+            }
+            let .Some(existing) = store_get(mut store, ukey)? else {
+                return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found")
+            }
+            if req.content_range is .Some(cr) {
+                oci_check_content_range(cr, existing.data.len(), req.body.len())?
+            }
+            if existing.data.len() + req.body.len() > OCI_MAX_UPLOAD_BYTES {
+                fail http_err(413, "Upload exceeds maximum allowed size")
+            }
+            let combined = std.bytes.Bytes.with_capacity(existing.data.len() + req.body.len())
+            combined.push_bytes(existing.data)
+            combined.push_bytes(req.body)
+            let new_len = combined.len()
+            let updated_meta = OciUploadMeta { owner: meta.owner, name: meta.name, created_ms: meta.created_ms, size: new_len }
+            let ok_d = store_put(mut store, ukey, std.bytes.Bytes.into_vec(move combined), .Some(existing.etag))?
+            let ok_m = store_put_str(mut store, mkey, std.json.encode(updated_meta), .Some(mobj.etag))?
+            if !ok_d || !ok_m { fail http_err(409, "Concurrent upload modification") }
+            let end_byte = if new_len > 0 { new_len - 1 } else { 0 }
+            return oci_resp(http.Response.empty(202))
+                .with_header("Location", "/v2/$name/blobs/uploads/$uid")
+                .with_header("Docker-Upload-UUID", uid)
+                .with_header("Range", "0-$end_byte")
+        }
+        if req.method == .Put {
+            reg_require(user, .Oci, "publish", name)?
+            let .Some(digest) = parse_query_param(req.query, "digest") else {
+                return oci_error(400, "DIGEST_INVALID", "Missing digest")
+            }
+            if !is_sha256_digest(digest) { return oci_error(400, "DIGEST_INVALID", "Invalid digest") }
+            let .Some(mobj) = store_get(mut store, mkey)? else {
+                return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found")
+            }
+            let meta = std.json.decode_bytes<OciUploadMeta>(mobj.data) catch {
+                std.json.Bad { .. } => { return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found") }
+            }
+            if meta.owner != user.id || meta.name != name || (now_ms() - meta.created_ms) > OCI_UPLOAD_TTL_MS {
+                let _ = try store_delete(mut store, mkey)
+                let _ = try store_delete(mut store, ukey)
+                return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found")
+            }
+            let .Some(existing) = store_get(mut store, ukey)? else {
+                return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found")
+            }
+            if existing.data.len() + req.body.len() > OCI_MAX_UPLOAD_BYTES {
+                fail http_err(413, "Upload exceeds maximum allowed size")
+            }
+            let combined = std.bytes.Bytes.with_capacity(existing.data.len() + req.body.len())
+            combined.push_bytes(existing.data)
+            combined.push_bytes(req.body)
+            let full = std.bytes.Bytes.into_vec(move combined)
+            let actual = "sha256:${sha256_hex(full)}"
+            if actual != digest { return oci_error(400, "DIGEST_INVALID", "Digest mismatch") }
+            store_delete(mut store, ukey)?
+            store_delete(mut store, mkey)?
+            let input = PublishInput {
+                name: name.clone(),
+                version: digest.clone(),
+                metadata_json: "{\"kind\":\"blob\"}",
+                files: [PublishFile { name: "blob", data: move full, content_type: "application/octet-stream" }],
+                append: false,
+                retag_existing: false,
+                tags: [],
+            }
+            let _ = reg_publish(mut store, user, .Oci, move input)?
+            return oci_resp(http.Response.empty(201))
+                .with_header("Location", "/v2/$name/blobs/$digest")
+                .with_header("Docker-Content-Digest", digest)
+        }
+        if req.method == .Delete {
+            reg_require(user, .Oci, "publish", name)?
+            let .Some(mobj) = store_get(mut store, mkey)? else {
+                return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found")
+            }
+            let meta = std.json.decode_bytes<OciUploadMeta>(mobj.data) catch {
+                std.json.Bad { .. } => { return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found") }
+            }
+            if meta.owner != user.id || meta.name != name {
+                return oci_error(404, "BLOB_UPLOAD_UNKNOWN", "Upload session not found")
+            }
+            store_delete(mut store, ukey)?
+            store_delete(mut store, mkey)?
+            return oci_resp(http.Response.empty(204))
+        }
+    }
+
+    // /v2/<name>/blobs/<digest>
+    let blob_pos: Option<u64> = try { .Some(clean.find("/blobs/")?) } catch { NotFound { .. } => .None }
+    if blob_pos is .Some(idx) {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let name = clean[0..idx].clone()
+        let digest = clean[(idx + 7)..clean.len()].clone()
+        if !is_sha256_digest(digest) { return oci_error(400, "DIGEST_INVALID", "Invalid digest") }
+        let resp = reg_download(mut store, user, .Oci, name, digest, "blob", req.if_none_match, req.range_hdr, req.if_range, req.method == .Head)?
+        return oci_resp(move resp).with_header("Docker-Content-Digest", digest)
+    }
+
+    // /v2/<name>/manifests/<ref>
+    let man_pos: Option<u64> = try { .Some(clean.find("/manifests/")?) } catch { NotFound { .. } => .None }
+    if man_pos is .Some(idx) {
+        let name = clean[0..idx].clone()
+        let reference = clean[(idx + 11)..clean.len()].clone()
+        let is_digest = is_sha256_digest(reference)
+        if !is_digest {
+            if reference.contains(":") || !is_valid_oci_tag(reference) {
+                return oci_error(400, "NAME_INVALID", "Invalid manifest reference")
+            }
+        }
+
+        if is_read {
+            reg_require(user, .Oci, "read", name)?
+            let target_digest = if is_digest {
+                reference.clone()
+            } else {
+                let .Some(pkg) = reg_get(store, user, .Oci, name)? else {
+                    return oci_error(404, "MANIFEST_UNKNOWN", "Manifest unknown to registry")
+                }
+                let .Some(d) = pkg_find_tag(pkg, reference) else {
+                    return oci_error(404, "MANIFEST_UNKNOWN", "Manifest unknown to registry")
+                }
+                d
+            }
+            let resp = reg_download(mut store, user, .Oci, name, target_digest, "manifest", req.if_none_match, req.range_hdr, req.if_range, req.method == .Head)?
+            return oci_resp(move resp).with_header("Docker-Content-Digest", target_digest)
+        }
+        if req.method == .Put {
+            reg_require(user, .Oci, "publish", name)?
+            if req.body.len() == 0 || req.body.len() > OCI_MAX_MANIFEST_BYTES {
+                return oci_error(413, "SIZE_INVALID", "Manifest exceeds size limit")
+            }
+            std.bytes.validate_utf8(req.body) catch {
+                std.Malformed { .. } => { return oci_error(400, "MANIFEST_INVALID", "Manifest must be valid UTF-8 JSON") }
+            }
+            let digest = "sha256:${sha256_hex(req.body)}"
+            if is_digest && reference != digest {
+                return oci_error(400, "DIGEST_INVALID", "Manifest digest does not match reference")
+            }
+            let cur = std.json.Cursor.new(req.body)
+            let rk = cur.kind() catch { std.json.Bad { .. } => { return oci_error(400, "MANIFEST_INVALID", "Invalid manifest JSON") } }
+            if rk != .Object { return oci_error(400, "MANIFEST_INVALID", "Manifest must be a JSON object") }
+
+            let sv = cur.u64_or("schemaVersion", 0) catch { std.json.Bad { .. } => 0 }
+            if sv != 2 { return oci_error(400, "MANIFEST_INVALID", "Unsupported schemaVersion") }
+
+            let header_mt = match req.content_type {
+                .Some(ct) => oci_normalize_media_type(ct),
+                .None => "",
+            }
+            let body_mt = match cur.opt_str("mediaType") catch { std.json.Bad { .. } => .None } {
+                .Some(m) => oci_normalize_media_type(m),
+                .None => "",
+            }
+            if body_mt.len() > 0 && header_mt.len() > 0 && body_mt != header_mt {
+                return oci_error(400, "MANIFEST_INVALID", "Content-Type does not match manifest mediaType")
+            }
+            let media_type = if body_mt.len() > 0 { body_mt } else { header_mt }
+            if !is_oci_image_mt(media_type) && !is_oci_index_mt(media_type) {
+                return oci_error(400, "MANIFEST_INVALID", "Unsupported manifest mediaType")
+            }
+
+            let blob_refs: Vec<OciRef> = []
+            let man_refs: Vec<OciRef> = []
+            let subject_digest = ""
+            let artifact_type = cur.opt_str("artifactType") catch { std.json.Bad { .. } => .None } ?? ""
+
+            let iter = cur
+            while true {
+                let fld = iter.next_field() catch { std.json.Bad { .. } => { return oci_error(400, "MANIFEST_INVALID", "Invalid manifest JSON") } }
+                let .Some(f) = fld else { break }
+                let fk = f.key_str() catch { std.json.Bad { .. } => { return oci_error(400, "MANIFEST_INVALID", "Invalid manifest JSON") } }
+                if is_reserved_segment(fk) || ascii_lower(fk) == "urls" {
+                    return oci_error(400, "MANIFEST_INVALID", "Forbidden property in manifest")
+                }
+                if is_oci_image_mt(media_type) {
+                    if fk != "schemaVersion" && fk != "mediaType" && fk != "artifactType" && fk != "config" && fk != "layers" && fk != "subject" && fk != "annotations" {
+                        return oci_error(400, "MANIFEST_INVALID", "Unexpected property in image manifest")
+                    }
+                } else {
+                    if fk != "schemaVersion" && fk != "mediaType" && fk != "artifactType" && fk != "manifests" && fk != "subject" && fk != "annotations" {
+                        return oci_error(400, "MANIFEST_INVALID", "Unexpected property in image index")
+                    }
+                }
+            }
+
+            let subj_opt = cur.opt_field("subject") catch { std.json.Bad { .. } => .None }
+            if subj_opt is .Some(sc) {
+                let sref = oci_parse_descriptor(sc) catch {
+                    HttpErr { .. } => { return oci_error(400, "MANIFEST_INVALID", "Invalid subject descriptor") }
+                }
+                subject_digest = sref.digest
+            }
+
+            if is_oci_image_mt(media_type) {
+                let cfg_cur = cur.field("config") catch {
+                    std.json.Bad { .. } => { return oci_error(400, "MANIFEST_INVALID", "Missing config descriptor") }
+                }
+                let cfg_ref = oci_parse_descriptor(cfg_cur) catch {
+                    HttpErr { .. } => { return oci_error(400, "MANIFEST_INVALID", "Invalid config descriptor") }
+                }
+                if artifact_type.len() == 0 {
+                    artifact_type = cfg_cur.opt_str("mediaType") catch { std.json.Bad { .. } => .None } ?? ""
+                }
+                blob_refs.push(cfg_ref)
+                let layers_cur = cur.field("layers") catch {
+                    std.json.Bad { .. } => { return oci_error(400, "MANIFEST_INVALID", "Missing layers array") }
+                }
+                let lc = layers_cur
+                while true {
+                    let elem = lc.next_elem() catch {
+                        std.json.Bad { .. } => { return oci_error(400, "MANIFEST_INVALID", "Invalid layers array") }
+                    }
+                    let .Some(ec) = elem else { break }
+                    if blob_refs.len() > 1024 { return oci_error(400, "MANIFEST_INVALID", "Too many descriptors") }
+                    let lref = oci_parse_descriptor(ec) catch {
+                        HttpErr { .. } => { return oci_error(400, "MANIFEST_INVALID", "Invalid layer descriptor") }
+                    }
+                    blob_refs.push(lref)
+                }
+            } else {
+                let mans_cur = cur.field("manifests") catch {
+                    std.json.Bad { .. } => { return oci_error(400, "MANIFEST_INVALID", "Missing manifests array") }
+                }
+                let mc = mans_cur
+                while true {
+                    let elem = mc.next_elem() catch {
+                        std.json.Bad { .. } => { return oci_error(400, "MANIFEST_INVALID", "Invalid manifests array") }
+                    }
+                    let .Some(ec) = elem else { break }
+                    if man_refs.len() >= 1024 { return oci_error(400, "MANIFEST_INVALID", "Too many descriptors") }
+                    let mref = oci_parse_descriptor(ec) catch {
+                        HttpErr { .. } => { return oci_error(400, "MANIFEST_INVALID", "Invalid manifest descriptor") }
+                    }
+                    if mref.digest == digest {
+                        return oci_error(400, "MANIFEST_INVALID", "Image index cannot reference itself")
+                    }
+                    man_refs.push(mref)
+                }
+            }
+
+            let existing_pkg = store_get_pkg(store, package_key(.Oci, name))
+            if oci_verify_repo_refs(existing_pkg, blob_refs, "blob") is .Some(err_r) {
+                return err_r
+            }
+            if oci_verify_repo_refs(existing_pkg, man_refs, "manifest") is .Some(err_r) {
+                return err_r
+            }
+
+            let tags: Vec<TagEntry> = if !is_digest { [TagEntry { tag: reference.clone(), version: digest.clone() }] } else { [] }
+            let meta = std.bytes.Bytes.with_capacity(256)
+            meta.push_str("{\"kind\":\"manifest\",\"digest\":")
+            json_push_str(mut meta, digest)
+            meta.push_str(",\"mediaType\":")
+            json_push_str(mut meta, media_type)
+            meta.push_str(",\"size\":")
+            meta.push_u64(req.body.len())
+            if artifact_type.len() > 0 {
+                meta.push_str(",\"artifactType\":")
+                json_push_str(mut meta, artifact_type)
+            }
+            if subject_digest.len() > 0 {
+                meta.push_str(",\"subject\":")
+                json_push_str(mut meta, subject_digest)
+            }
+            meta.push_byte('}')
+            let meta_str = meta.to_str() catch { std.Malformed { .. } => "{}" }
+            let input = PublishInput {
+                name: name.clone(),
+                version: digest.clone(),
+                metadata_json: meta_str,
+                files: [PublishFile { name: "manifest", data: req.body.clone(), content_type: media_type }],
+                append: false,
+                retag_existing: !is_digest,
+                tags: move tags,
+            }
+            let _ = reg_publish(mut store, user, .Oci, move input)?
+            return oci_resp(http.Response.empty(201))
+                .with_header("Location", "/v2/$name/manifests/$digest")
+                .with_header("Docker-Content-Digest", digest)
+        }
+        if req.method == .Delete {
+            if is_digest { return oci_error(405, "UNSUPPORTED", "Manifests are immutable") }
+            reg_set_tags(mut store, user, .Oci, name, [TagChange { tag: reference, version: .None, has_expected: false, expected: .None }])?
+            return oci_resp(http.Response.empty(202))
+        }
+    }
+
+    // /v2/<name>/referrers/<digest>
+    let ref_pos: Option<u64> = try { .Some(clean.find("/referrers/")?) } catch { NotFound { .. } => .None }
+    if ref_pos is .Some(idx) {
+        if !is_read { fail http_err_hdr(405, "Method not allowed", "Allow", "GET, HEAD") }
+        let name = clean[0..idx].clone()
+        let digest = clean[(idx + 11)..clean.len()].clone()
+        if !is_sha256_digest(digest) { return oci_error(400, "DIGEST_INVALID", "Invalid digest") }
+        reg_require(user, .Oci, "read", name)?
+        let filter_at = parse_query_param(req.query, "artifactType")
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[")
+        let emitted: u64 = 0
+        if reg_get(store, user, .Oci, name)? is .Some(pkg) {
+            for i in 0..pkg.releases.len() {
+                if emitted >= 256 { break }
+                let r = pkg.releases[i]
+                if r.metadataJson.len() <= 2 { continue }
+                let mc = std.json.Cursor.new(std.bytes.of_str(r.metadataJson))
+                let subj = mc.opt_str("subject") catch { std.json.Bad { .. } => .None } ?? ""
+                if subj != digest { continue }
+                let at = mc.opt_str("artifactType") catch { std.json.Bad { .. } => .None } ?? ""
+                if filter_at is .Some(want_at) {
+                    if at != want_at { continue }
+                }
+                let mt = mc.opt_str("mediaType") catch { std.json.Bad { .. } => .None } ?? OCI_IMG_MT
+                let sz = mc.u64_or("size", 0) catch { std.json.Bad { .. } => 0 }
+                if emitted > 0 { out.push_byte(',') }
+                out.push_str("{\"mediaType\":")
+                json_push_str(mut out, mt)
+                out.push_str(",\"digest\":")
+                json_push_str(mut out, r.version)
+                out.push_str(",\"size\":")
+                out.push_u64(sz)
+                if at.len() > 0 {
+                    out.push_str(",\"artifactType\":")
+                    json_push_str(mut out, at)
+                }
+                out.push_byte('}')
+                emitted += 1
+            }
+        }
+        out.push_str("]}")
+        let body = out.to_str() catch { std.Malformed { .. } => "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[]}" }
+        let resp = oci_resp(http.Response.text(200, move body).with_content_type(OCI_IDX_MT))
+        if filter_at is .Some(_) {
+            return resp.with_header("OCI-Filters-Applied", "artifactType")
+        }
+        return resp
+    }
+
+    oci_error(404, "NAME_UNKNOWN", "Route not found")
+}
