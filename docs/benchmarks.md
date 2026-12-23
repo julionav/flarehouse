@@ -1,6 +1,6 @@
 # Verification and performance
 
-The [latest hosted comparison](locked-installs.md) measures empty-cache installs and authoritative permission checks against a live Worker. The [local comparison](performance.md) covers loopback reads and configurable upload measurements. The [Bun/TypeScript vs Blood comparison](blood-benchmarks.md) benchmarks the Bun/TypeScript server against the native Blood server (`blood/`) across 75 operations covering all 8 formats, MCP, console API, startup, and memory.
+The [latest hosted comparison](locked-installs.md) measures empty-cache installs and authoritative permission checks against a live Worker. The [local comparison](performance.md) covers loopback reads and configurable upload measurements. The [Blood server benchmarks](blood-benchmarks.md) cover the native Blood server (`blood/`) across 75 operations covering all 8 formats, MCP, console API, startup, and memory.
 
 ## Earlier single-object build measured on December 21, 2026
 

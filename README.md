@@ -79,7 +79,21 @@ bun run bench:npm-history
 bun run bench:worker:npm-history
 ```
 
-[Cloudflare vs npmjs.org](docs/cloudflare-benchmark.md) covers live HTTPS installs, archive reads and the cost of checking grants. [Local performance and large uploads](docs/performance.md) includes the separate opt-in loopback comparison. [Bun/TypeScript vs Blood benchmarks](docs/blood-benchmarks.md) compares the Bun/TypeScript server against the native [Blood](blood/) server across all 8 package formats, MCP, console API, startup latency, and memory footprint. [Verification and benchmarks](docs/benchmarks.md) covers prerequisites for all eight native suites, local measurements, and how to repeat them. [Architecture and API](docs/integration.md) describes the storage contract, failure handling, operator costs, and adapter boundary.
+[Cloudflare vs npmjs.org](docs/cloudflare-benchmark.md) covers live HTTPS installs, archive reads and the cost of checking grants. [Local performance and large uploads](docs/performance.md) includes the separate opt-in loopback comparison. [Blood server benchmarks](docs/blood-benchmarks.md) covers the native [Blood](blood/) server across all 8 package formats, MCP, console API, startup latency, and memory footprint. [Verification and benchmarks](docs/benchmarks.md) covers prerequisites for all eight native suites, local measurements, and how to repeat them. [Architecture and API](docs/integration.md) describes the storage contract, failure handling, operator costs, and adapter boundary.
+
+## Blood server benchmarks
+
+Measured on Apple M4 Max (macOS `arm64`), Blood `0.0.19` (`--release --opt 3 --lto thin`), on-disk SQLite, 75 operations / 7,092 timed samples with 0 errors ([full tables](docs/blood-benchmarks.md) · [raw JSON](docs/benchmarks/blood.json)):
+
+| Metric                              |                                Blood (native) |
+| ----------------------------------- | --------------------------------------------: |
+| Standalone binary size              |                                      6.11 MiB |
+| Cold startup (p50)                  |                                      37.18 ms |
+| Idle / post-load memory (RSS)       |                          5.92 MiB / 13.03 MiB |
+| Concurrent metadata reads (`c=8`)   | 56,227 – 158,138 ops/s (p50 `0.045–0.116 ms`) |
+| Concurrent 16 KiB downloads (`c=8`) | 74,344 – 111,399 ops/s (p50 `0.067–0.102 ms`) |
+| Package publish (`c=1`, 16 KiB)     |   1,647 – 10,333 ops/s (p50 `0.089–0.592 ms`) |
+| MCP & console reads (`c=1`)         |           up to 28,731 ops/s (p50 `0.034 ms`) |
 
 ## Project status
 
