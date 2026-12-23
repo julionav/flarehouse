@@ -86,6 +86,7 @@ export const LoginView = Html.component({
 
     return h.div.class('login-shell').children(
       h.div.class('login-topbar').children(
+        h.a.class('login-back').attr('href', '/').children('← Overview'),
         ThemeButton(h, {
           mode: h.props.theme,
           onCycle: LoginMessage.ClickedCycleTheme(),
@@ -101,7 +102,7 @@ export const LoginView = Html.component({
               FlarehouseMark(h, 38),
               h.div(
                 h.h1.class('login-title').children('Flarehouse'),
-                h.p.class('login-desc').children('Sign in to your private artifact registry'),
+                h.p.class('login-desc').children('Single-owner private registry — no accounts required'),
               ),
             ),
           h.props.notice !== null
@@ -127,9 +128,10 @@ export const LoginView = Html.component({
                         Input(h, {
                           element: field.control(h.input.class('input input-has-right mono')).attrs({
                             type: model.reveal ? 'text' : 'password',
-                            autocomplete: 'off',
+                            name: 'token',
+                            autocomplete: 'current-password',
                             spellcheck: 'false',
-                            placeholder: 'Paste your token…',
+                            placeholder: 'flr_… or owner secret',
                             'aria-errormessage': errorMessage !== null ? 'login-error' : undefined,
                             autofocus: '',
                           }),
@@ -151,7 +153,7 @@ export const LoginView = Html.component({
                       ),
                       field
                         .description(h.p.class('field-hint'))
-                        .children('Granular API tokens are supported and show only permitted packages.'),
+                        .children('Paste your owner secret or a scoped CLI token.'),
                     ),
                 }),
                 errorMessage !== null
@@ -170,12 +172,42 @@ export const LoginView = Html.component({
                 }).children(busy ? 'Verifying session…' : 'Sign in'),
               ),
           }),
+          h.dl
+            .class('login-credentials')
+            .children(
+              h.div
+                .class('login-cred-row')
+                .children(
+                  h.dt.class('login-cred-term').children('Owner secret'),
+                  h.dd
+                    .class('login-cred-desc')
+                    .children(
+                      'Full access & token management. Found in ',
+                      h.code.class('inline-code').children('.flarehouse/owner-token'),
+                      ' locally or ',
+                      h.code.class('inline-code').children('FLAREHOUSE_OWNER_TOKEN'),
+                      ' on Workers.',
+                    ),
+                ),
+              h.div
+                .class('login-cred-row')
+                .children(
+                  h.dt.class('login-cred-term').children('Scoped token'),
+                  h.dd
+                    .class('login-cred-desc')
+                    .children(
+                      'Any ',
+                      h.code.class('inline-code').children('flr_…'),
+                      ' token — opens a console scoped to that token’s permitted formats, packages, and actions.',
+                    ),
+                ),
+            ),
           h.div
             .class('login-note')
             .children(
-              LockIcon(h, 15),
+              LockIcon(h, 14),
               h.span(
-                'Tokens are exchanged for a same-origin HttpOnly session cookie and are never persisted in browser storage.',
+                'Exchanged for a same-origin HttpOnly session cookie and never stored in browser storage.',
               ),
             ),
         ),

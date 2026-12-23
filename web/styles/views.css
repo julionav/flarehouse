@@ -167,19 +167,44 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 24px 16px;
+  padding: 56px 16px 24px;
   background: radial-gradient(640px 320px at 50% 0%, var(--accent-soft), transparent 72%), var(--bg);
 }
 
 .login-topbar {
   position: fixed;
   top: 16px;
+  left: 16px;
   right: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+}
+
+.login-topbar > * {
+  pointer-events: auto;
+}
+
+.login-back {
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--ink-muted);
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  transition:
+    background-color 140ms var(--ease),
+    color 140ms var(--ease);
+}
+
+.login-back:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
 }
 
 .login-card {
-  width: min(420px, 100%);
-  padding: 30px 28px 26px;
+  width: min(448px, 100%);
+  padding: 28px 28px 24px;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--surface);
@@ -202,7 +227,7 @@
 
 .login-desc {
   margin: 2px 0 0;
-  font-size: 0.88rem;
+  font-size: 0.85rem;
   color: var(--ink-muted);
 }
 
@@ -210,6 +235,46 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.login-credentials {
+  margin: 18px 0 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.login-cred-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.login-cred-term {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.login-cred-desc {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.inline-code {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--ink-secondary);
 }
 
 .login-source {
@@ -220,15 +285,20 @@
 }
 
 .login-note {
-  margin: 18px 0 0;
-  padding-top: 14px;
+  margin: 14px 0 0;
+  padding-top: 12px;
   border-top: 1px solid var(--border);
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   color: var(--ink-muted);
   line-height: 1.45;
+}
+
+.login-note svg {
+  flex: none;
+  margin-top: 2px;
 }
 
 /* Stats strip */
